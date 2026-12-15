@@ -1,0 +1,430 @@
+{
+  "build": "24B156",
+  "bundle": "/System/Library/Frameworks/CoreImage.framework",
+  "files": {
+    "CIContourPreview.scube": {
+      "bytes": 131072,
+      "sha256": "44d3328d1956d46627833e28e69280745a380d171774da4b94f81d5207f4c722"
+    },
+    "CIPhotoEffect3DCommercial.scube": {
+      "bytes": 131072,
+      "sha256": "092dbc021194c1f843252a95279b632b45cf88a1279814516e69bf520f639c48"
+    },
+    "CIPhotoEffect3DCommercialBG.scube": {
+      "bytes": 131072,
+      "sha256": "092dbc021194c1f843252a95279b632b45cf88a1279814516e69bf520f639c48"
+    },
+    "CIPhotoEffect3DDramatic.1.scube": {
+      "bytes": 131072,
+      "sha256": "e3f88ce132da7ebc6a877f9bd2018fdcb2266f569446250eb381316ef5624e10"
+    },
+    "CIPhotoEffect3DDramatic.scube": {
+      "bytes": 131072,
+      "sha256": "1547a78e5190ceffde8c3b8459ef575756644baba3eb08b32d36e2d20081fbd9"
+    },
+    "CIPhotoEffect3DDramaticBG.1.scube": {
+      "bytes": 131072,
+      "sha256": "e3f88ce132da7ebc6a877f9bd2018fdcb2266f569446250eb381316ef5624e10"
+    },
+    "CIPhotoEffect3DDramaticBG.scube": {
+      "bytes": 131072,
+      "sha256": "5fb59e4667c88b3421e3f797972992ba8d88cdcb8f6b85765b9d4221830ba336"
+    },
+    "CIPhotoEffect3DDramaticCool.1.scube": {
+      "bytes": 131072,
+      "sha256": "44a668f390a47f39c35716315f29a5ec45872c2d3b7f9cf9dcf7297ef2cb734c"
+    },
+    "CIPhotoEffect3DDramaticCool.scube": {
+      "bytes": 131072,
+      "sha256": "5a39b77aa7726c00826b92380b5e26269c259bdb3555630c98c6e4668726e8ab"
+    },
+    "CIPhotoEffect3DDramaticCoolBG.1.scube": {
+      "bytes": 131072,
+      "sha256": "44a668f390a47f39c35716315f29a5ec45872c2d3b7f9cf9dcf7297ef2cb734c"
+    },
+    "CIPhotoEffect3DDramaticCoolBG.scube": {
+      "bytes": 131072,
+      "sha256": "fdb5501956a7afc0bf13bd8b9f11bafe8daa42ec8e542c54e8bad5085c0fcc9c"
+    },
+    "CIPhotoEffect3DDramaticWarm.1.scube": {
+      "bytes": 131072,
+      "sha256": "33f820d1173368bffcf9cae1ac56883fe34e43422afa919ceefd6d9c64f3eab0"
+    },
+    "CIPhotoEffect3DDramaticWarm.scube": {
+      "bytes": 131072,
+      "sha256": "8d3378b90f9174ff65963c554c62025936ee6ade9abfd89c0974549fb47d493f"
+    },
+    "CIPhotoEffect3DDramaticWarmBG.1.scube": {
+      "bytes": 131072,
+      "sha256": "33f820d1173368bffcf9cae1ac56883fe34e43422afa919ceefd6d9c64f3eab0"
+    },
+    "CIPhotoEffect3DDramaticWarmBG.scube": {
+      "bytes": 131072,
+      "sha256": "e3377317189aeeb9dc21f0dc8fb3700f74a0fbe98b341c6f4e13366f8a7296a8"
+    },
+    "CIPhotoEffect3DNoir.1.scube": {
+      "bytes": 131072,
+      "sha256": "4ca9290df00008d96c7113c860d42f99e5f539fae922c534fbb7eb216f6cc387"
+    },
+    "CIPhotoEffect3DNoir.scube": {
+      "bytes": 131072,
+      "sha256": "30f9a06012a2de6837b5e7a75278f784c2e311ce873d8fec90e411cfb66c98c2"
+    },
+    "CIPhotoEffect3DNoirBG.1.scube": {
+      "bytes": 131072,
+      "sha256": "4ca9290df00008d96c7113c860d42f99e5f539fae922c534fbb7eb216f6cc387"
+    },
+    "CIPhotoEffect3DNoirBG.scube": {
+      "bytes": 131072,
+      "sha256": "78a62d35415b1b0edd7e380704e8eff918e78fe43e8e3a0c46355842286dbbb7"
+    },
+    "CIPhotoEffect3DSilverplate.1.scube": {
+      "bytes": 131072,
+      "sha256": "b405f4c5f1dc17c47098467f57b2bed85bc3a6465cbdfa90184c6f4d7bee47f0"
+    },
+    "CIPhotoEffect3DSilverplate.scube": {
+      "bytes": 131072,
+      "sha256": "c39ceccc7237a2730c70d11ccbe77b7c8f5761d99892fe9d2778c20f10be111a"
+    },
+    "CIPhotoEffect3DSilverplateBG.1.scube": {
+      "bytes": 131072,
+      "sha256": "b405f4c5f1dc17c47098467f57b2bed85bc3a6465cbdfa90184c6f4d7bee47f0"
+    },
+    "CIPhotoEffect3DSilverplateBG.scube": {
+      "bytes": 131072,
+      "sha256": "f7282d023724638123151042cc9af28895a4122711dc103567ad62aebebbfd86"
+    },
+    "CIPhotoEffect3DVivid.1.scube": {
+      "bytes": 131072,
+      "sha256": "f9307eea3aca88a1e2be0de1d11b67ac02bc5148378145eb95167a586b598b3b"
+    },
+    "CIPhotoEffect3DVivid.scube": {
+      "bytes": 131072,
+      "sha256": "bf9d62aa62b2837386de8ad3653928251d901cdae7d4f7e7231a80339edaf857"
+    },
+    "CIPhotoEffect3DVividBG.1.scube": {
+      "bytes": 131072,
+      "sha256": "f9307eea3aca88a1e2be0de1d11b67ac02bc5148378145eb95167a586b598b3b"
+    },
+    "CIPhotoEffect3DVividBG.scube": {
+      "bytes": 131072,
+      "sha256": "c831ee9639b0508b465a1696e60c44684b9a788c0877b65c0c47021c0ea6d35c"
+    },
+    "CIPhotoEffect3DVividCool.1.scube": {
+      "bytes": 131072,
+      "sha256": "c21dcbf64376e0f5885462ba248e921c74c22469278c6615c1605e64c1e9f64d"
+    },
+    "CIPhotoEffect3DVividCool.scube": {
+      "bytes": 131072,
+      "sha256": "0e1934cfe2557175faa1be7a868848742943966affae081a193fc7e01a4567a1"
+    },
+    "CIPhotoEffect3DVividCoolBG.1.scube": {
+      "bytes": 131072,
+      "sha256": "c21dcbf64376e0f5885462ba248e921c74c22469278c6615c1605e64c1e9f64d"
+    },
+    "CIPhotoEffect3DVividCoolBG.scube": {
+      "bytes": 131072,
+      "sha256": "de6299b9e7d4129eea87f7036c5f2dcfdec3c8dba6ad67f3a5424bf52145a795"
+    },
+    "CIPhotoEffect3DVividWarm.1.scube": {
+      "bytes": 131072,
+      "sha256": "dabe0a02b14600f5afb2885c87bddc04288f2cc87cc8a377bad972e351e8e548"
+    },
+    "CIPhotoEffect3DVividWarm.scube": {
+      "bytes": 131072,
+      "sha256": "4d43c9d505ccaf36e9b4cc526fe542c73e24d9885b9e1cfa19ccdbc7af75b043"
+    },
+    "CIPhotoEffect3DVividWarmBG.1.scube": {
+      "bytes": 131072,
+      "sha256": "dabe0a02b14600f5afb2885c87bddc04288f2cc87cc8a377bad972e351e8e548"
+    },
+    "CIPhotoEffect3DVividWarmBG.scube": {
+      "bytes": 131072,
+      "sha256": "1f9999adaed3b456389e636ee111f360b965fa10577948775c3cd5bd569af534"
+    },
+    "CIPhotoEffectChrome.scube": {
+      "bytes": 131072,
+      "sha256": "a968087d28351ad1f4c84276d74768a6308b2b4030ecf0f74bf8fad94541e9fe"
+    },
+    "CIPhotoEffectFade.scube": {
+      "bytes": 131072,
+      "sha256": "15aad9e7d2626661f29d3bb78aef0c7705d019dcf56293389639dd9176789d12"
+    },
+    "CIPhotoEffectInstant.1.scube": {
+      "bytes": 131072,
+      "sha256": "7c04fb9009a4ed2e5e9d8087f6dd5a2f28fbae7ab73212473f37e73d98e98fed"
+    },
+    "CIPhotoEffectInstant.scube": {
+      "bytes": 131072,
+      "sha256": "bed9c5be63057d868ae9ee6baea40c3edba9e3f9246aee4acb7dc83fa169164e"
+    },
+    "CIPhotoEffectMono.1.scube": {
+      "bytes": 131072,
+      "sha256": "7657c4b90ac988ee16a0efbda9944aacdec109bce1c869b3fd9ac67e6d435070"
+    },
+    "CIPhotoEffectMono.2.scube": {
+      "bytes": 131072,
+      "sha256": "5dbb5e52e73c042c17f9f34c52c0b68d1a46648b90a5cab0e94aed39c9651f96"
+    },
+    "CIPhotoEffectMono.scube": {
+      "bytes": 131072,
+      "sha256": "2de27b7f855515d89f38125337acea125f046d1afb3e8b81399a30a0ae90edce"
+    },
+    "CIPhotoEffectNoir.1.scube": {
+      "bytes": 131072,
+      "sha256": "dd087bd5fca97c0a84d4e04638f98863aff7649b1e0fb067536418aeed7e524b"
+    },
+    "CIPhotoEffectNoir.scube": {
+      "bytes": 131072,
+      "sha256": "1e786ef1f23be5e2f9b2f45c51d09e46c5f552951564eb6c9c8d0ec16fbf2300"
+    },
+    "CIPhotoEffectProcess.scube": {
+      "bytes": 131072,
+      "sha256": "76f7f2f0f37ceba9b0ed04a8b8ae0057bb77983e0d7194c88f1a3678a9c5ed18"
+    },
+    "CIPhotoEffectStageMono.scube": {
+      "bytes": 131072,
+      "sha256": "d5eb8be5881de926cb6fc6d3dd1ef89af0ee565b37006849f3e3f26dc9db4822"
+    },
+    "CIPhotoEffectTonal.1.scube": {
+      "bytes": 131072,
+      "sha256": "f9bec6d993fba419035f18af67ceb0425028d5102f6fdcbb94aa04d67500d928"
+    },
+    "CIPhotoEffectTonal.scube": {
+      "bytes": 131072,
+      "sha256": "4420b18c707dcff66caf48dd3550bdd32db40e627986ea0b6574e4c7e562fac6"
+    },
+    "CIPhotoEffectTransfer.1.scube": {
+      "bytes": 131072,
+      "sha256": "f1a60a1a1a2e1ad8e4c6ef42c8876f247e8b641b9b5f9907a2da4b47582a1bf5"
+    },
+    "CIPhotoEffectTransfer.scube": {
+      "bytes": 131072,
+      "sha256": "7ea07895a3c1f5daea28bf7c856449eb02241feda321c47996ddd028d4760764"
+    },
+    "CIPortraitBlurStitchableV2.metallib": {
+      "bytes": 468972,
+      "sha256": "0acb29fbd407aafa6d240bada485e146d42b2d54d3cc901c7045f0898b5d4c03"
+    },
+    "CIPortraitBlurStitchableV3.metallib": {
+      "bytes": 70128,
+      "sha256": "7b48cfefbfa1b1210ce385625e41f63e0d8a33c4c1ba75c44276947a67f5feda"
+    },
+    "CIStagePreview.scube": {
+      "bytes": 131072,
+      "sha256": "11c3e1e17627eb52b580b9b4d0a6a66fc58d4d51d0e9daf50ecc46eedef972d0"
+    },
+    "CIStageStandby.scube": {
+      "bytes": 131072,
+      "sha256": "62ad2510c87a059e974cd2df3f1dd2fd40b3e09e35717cd5b92cb296fc71c816"
+    },
+    "CIStudioPreview.scube": {
+      "bytes": 131072,
+      "sha256": "fd3422d08158d4b47da4694dc1763aa88e7d39487bb5a0ef1c12bb2e33f3b1e9"
+    },
+    "Categories.loctable": {
+      "bytes": 28115,
+      "sha256": "46ebef5c225fb03486d30aa7e2866a8bfb26be86c5f09974f57df28664d7f1d0"
+    },
+    "CoreImage.metallib": {
+      "bytes": 139140,
+      "sha256": "0dc32fd577ecd36a53fc716cc59383b9e226c3ae1d4f1a5937361d94a15eb075"
+    },
+    "Descriptions.loctable": {
+      "bytes": 5299335,
+      "sha256": "cc878813217c51813374a0f13dc04f5eb4f228bc85e30bd798545307e6c3c1e5"
+    },
+    "Filters.loctable": {
+      "bytes": 530010,
+      "sha256": "ba276762035681c5560bc67ce36c3aa8f2ced9fd9ee3afbafccebe27bb96d40b"
+    },
+    "Headers/CIBarcodeDescriptor.h": {
+      "bytes": 18977,
+      "sha256": "9f3f9d63bd33c917d205a5c837492b18d3e72e64b71a9013bc65a94ec78f8089"
+    },
+    "Headers/CIColor.h": {
+      "bytes": 15060,
+      "sha256": "4f0eaa3b68b23596f3a5227e91c364623c3a004b6b26d60904b61ef268bd0b9e"
+    },
+    "Headers/CIContext.h": {
+      "bytes": 47458,
+      "sha256": "ef87632884caeebd6a67577d43212d7e0da8ac609ec83db64cccf8e62609193d"
+    },
+    "Headers/CIDetector.h": {
+      "bytes": 11613,
+      "sha256": "7f4e053079920b6c7d56b76c385b706519a59684eb12b08869b3ae0381d4e7de"
+    },
+    "Headers/CIFeature.h": {
+      "bytes": 14608,
+      "sha256": "80903be7a3d67a0d380afc8f63c3f2b358fd38a82a17d55edfa1c17e553553ba"
+    },
+    "Headers/CIFilter.h": {
+      "bytes": 27089,
+      "sha256": "ad8c7b8fd0a6565dae5ae709d6476a3094ecf226cfa95253f5dd0c145294d0f3"
+    },
+    "Headers/CIFilterBuiltins.h": {
+      "bytes": 130709,
+      "sha256": "9234a3f161e9a3e070a00c88d3365b26fd0eaf927cc3186bb9dd4b96a63a3a20"
+    },
+    "Headers/CIFilterConstructor.h": {
+      "bytes": 498,
+      "sha256": "a682deb8c20e1fe1bdd888b7074ec9b1ec37f987468aa72cafb97383ae7f6bb9"
+    },
+    "Headers/CIFilterGenerator.h": {
+      "bytes": 7752,
+      "sha256": "ff0e3db3cae698dfb320a242c01b6f36b305f92c3a8e73fc02228cce44ccffde"
+    },
+    "Headers/CIFilterShape.h": {
+      "bytes": 1858,
+      "sha256": "1b861ef6808a5d62efb7f7661a8a869e54b62b43dbb52e1fb54fde4c93f56290"
+    },
+    "Headers/CIImage.h": {
+      "bytes": 44243,
+      "sha256": "c300e799244c585c46fd205a3bc9f2d346a5da8f52f30a6d43073f9c37df6c11"
+    },
+    "Headers/CIImageAccumulator.h": {
+      "bytes": 2224,
+      "sha256": "3f45404e4b18b5ce6bb289bd1a06952cdeaba04b92fa768794f9f7b285994548"
+    },
+    "Headers/CIImageProcessor.h": {
+      "bytes": 33076,
+      "sha256": "83ef331f05195a8e96517497c48ce71fc59a2f0a18782cf4d418b88a59416c63"
+    },
+    "Headers/CIImageProvider.h": {
+      "bytes": 9069,
+      "sha256": "819a2763ad89947aeae75e376b55a7720f4339a58e54c0441af521f8ed9379f7"
+    },
+    "Headers/CIKernel.h": {
+      "bytes": 15681,
+      "sha256": "803eb71a30d256761e8df31adc80fb8cf7e5ef286cc07090edfeb534dbdced81"
+    },
+    "Headers/CIKernelMetalLib.h": {
+      "bytes": 12818,
+      "sha256": "30c156f182557ca9915970182a8356442959110f528d109646b2ffa89319f947"
+    },
+    "Headers/CIPlugIn.h": {
+      "bytes": 1803,
+      "sha256": "c10c47f6368b733e27dc020ff04dc10c3e21e01e80fba9d8f30f9b8f5c520728"
+    },
+    "Headers/CIPlugInInterface.h": {
+      "bytes": 1132,
+      "sha256": "c3ef7fb7a41635e3cbc7d4ca946f31f882632e18d79d24921ecb70caacd695ef"
+    },
+    "Headers/CIRAWFilter.h": {
+      "bytes": 13763,
+      "sha256": "e23be3470b2e93cbaf85ae5d91246bc7716c7c65d6869265f6cc3ac77ce7273f"
+    },
+    "Headers/CIRAWFilter_Deprecated.h": {
+      "bytes": 15430,
+      "sha256": "1009df21df0f1972946bce1a04f11c803e4561b9c236a9fbb11aee85b0265ab1"
+    },
+    "Headers/CIRenderDestination.h": {
+      "bytes": 15490,
+      "sha256": "8d1eb33215942b62e09c9d0e59681101898df364550634034e15acb034ce5f3d"
+    },
+    "Headers/CISampler.h": {
+      "bytes": 3134,
+      "sha256": "6a25400244ebdbc9fd2632caabf1aa2c3b20cfeb3afd171e45b22ac55ab47757"
+    },
+    "Headers/CIVector.h": {
+      "bytes": 10375,
+      "sha256": "34bae286d8b7eb84d2dabbc4bef2c80832cb88ee50b58f792d15103df1d044a8"
+    },
+    "Headers/CoreImage.apinotes": {
+      "bytes": 38112,
+      "sha256": "a021fecbc3379024e0a2195c8415d258b4a73e28e7ef433fb40b2009641c5547"
+    },
+    "Headers/CoreImage.h": {
+      "bytes": 968,
+      "sha256": "0311cd04c0acdf1c40fdc210915706112efa8483ad474598b9ac5fc311b0c2c0"
+    },
+    "Headers/CoreImageDefines.h": {
+      "bytes": 2354,
+      "sha256": "6a8992219f46a022ca1e3a96023b8b2f747bd4f30e78499ec7a75c417b2282f2"
+    },
+    "Info.plist": {
+      "bytes": 755,
+      "sha256": "a8bc4006f95b7b3e4139c1ce38b5b7fa2f7de301cebb354eab3a9edf9ad529b8"
+    },
+    "InfoPlist.loctable": {
+      "bytes": 85,
+      "sha256": "015ccc22c7dd97a41481c29426779912908980b81bcf371f14ec54245aa5af54"
+    },
+    "Keys.loctable": {
+      "bytes": 303617,
+      "sha256": "3a7b8116a16cb2258781a614cfea70c01432129acc1726c5c45ca587314935c5"
+    },
+    "Modules/module.modulemap": {
+      "bytes": 200,
+      "sha256": "0d7e8a5f00c1f188c4e61aa1dac842486e36fffe77f6f448f74de04b6263c545"
+    },
+    "_CodeSignature/CodeResources": {
+      "bytes": 2467,
+      "sha256": "3c727b0f043e463c0227db49cef54c5567715986d08a46c98923c9bb73585e5a"
+    },
+    "ci_filters.metallib": {
+      "bytes": 767464,
+      "sha256": "edcc81198e81ad244b93f33ab1b406cfc15fa8228750fe8aeeedd604bdfa89f2"
+    },
+    "ci_filters_stitchable.metallib": {
+      "bytes": 5054116,
+      "sha256": "ac51c40ec00baa7860622013fba2416017b3bc7f0ec258b75fb8e0beffda0728"
+    },
+    "ci_raw.metallib": {
+      "bytes": 752033,
+      "sha256": "8ec84f9c961fcdce6e9721c7a7f0b9d125794b3d41c222b5d22990bd21bb0aab"
+    },
+    "ci_raw_stitchable.metallib": {
+      "bytes": 2331352,
+      "sha256": "422faa0076f22ae8e2db8d163930608a665cdcfc5c246ca07cfae3008ae53768"
+    },
+    "ci_stdlib.metallib": {
+      "bytes": 225144,
+      "sha256": "51d81a88a633107215c2b3ea362d57ef7eaccaa20be418524947fa475bcf8ce6"
+    },
+    "ci_stdlib_h.metallib": {
+      "bytes": 227130,
+      "sha256": "52198b2053426e0445cda969878d4459a37baeb6d3f067c63b52253c732a2da9"
+    },
+    "ci_stdlib_stitchable.metallib": {
+      "bytes": 1696464,
+      "sha256": "eba6130d7455f9e497192af06503803f6e6e47e155e13aa0968c363d3980df2c"
+    },
+    "ci_stdlib_stitchable_h.metallib": {
+      "bytes": 1655636,
+      "sha256": "f3fdc2c0491d044c6fdb26e4b761ecee0b233f1db98e98af51f48df823434aff"
+    },
+    "ci_ubershader.metallib": {
+      "bytes": 740204,
+      "sha256": "405276fe2e01d0487d3584c796a0f670fb57662f98d5290d1e3a1e44ad7f3407"
+    },
+    "ci_uberwrapper.metallib": {
+      "bytes": 4982676,
+      "sha256": "a976e265d1d900e1332156afd2e948c22c56ce9582d5940b1c1cd609b3d4e1dc"
+    },
+    "ci_uberwrapper_bin.metallib": {
+      "bytes": 8342272,
+      "sha256": "477822fb010566e0d09d8c3ab808f6d25929972330cf64c11d39c3dafd3c8b1a"
+    },
+    "coreui_archive_bin.metallib": {
+      "bytes": 1041664,
+      "sha256": "c10bdd140cb56b2a5de65deb7d35edd5002fbfce046aab316839fc03a5feae12"
+    },
+    "default.metallib": {
+      "bytes": 391276,
+      "sha256": "a2650ea71daec77e9e3ac40b5123985ed9fe172d5b9c5d688478142b8067f36b"
+    },
+    "photo_style_archive_bin.metallib": {
+      "bytes": 972944,
+      "sha256": "9d5483c317be031da081c35a7506e3b8acbf34638c93389d4713cb66a59480c9"
+    },
+    "redeye_repair_archive_bin.metallib": {
+      "bytes": 1894592,
+      "sha256": "1cf6e8c112107098bd0564f6a1060466e5ee7abd59d66b0bca1133d3f5b17cca"
+    },
+    "ubershader_archive_bin.metallib": {
+      "bytes": 1235184,
+      "sha256": "9d7612b8dda9f7751b5cd186d1f4386d97a59005173c1bb457c2c4b80f7a956d"
+    }
+  }
+}

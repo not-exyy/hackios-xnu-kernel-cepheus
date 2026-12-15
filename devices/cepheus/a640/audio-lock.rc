@@ -1,0 +1,1 @@
+/hakios/bin/rwtouch wait 95 flick 0.5 0.99 0.5 0.2 220 wait 14 button lock 100 wait 8 button lock 100 &

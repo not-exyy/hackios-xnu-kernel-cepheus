@@ -1,0 +1,324 @@
+diff --git a/BootShim/BootShim.S b/BootShim/BootShim.S
+index 4d20855..3c3b17b 100644
+--- a/BootShim/BootShim.S
++++ b/BootShim/BootShim.S
+@@ -28,6 +28,27 @@ _CopyLoop:
+   stp   x2, x3, [x5], #16
+   subs  x6, x6, #16
+   b.ne  _CopyLoop
++
++#ifdef PAYLOAD_BASE
++  /* x4 now points just past the FD: an optional "XNUP" payload may follow */
++  ldr   w2, [x4]
++  movz  w3, #0x4E58
++  movk  w3, #0x5055, lsl #16
++  cmp   w2, w3
++  b.ne  _NoPayload
++  ldr   w6, [x4, #4]    /* Payload Size */
++  add   x6, x6, #23     /* Header + Round Up to 16 */
++  and   x6, x6, #~15
++  movz  x5, #(PAYLOAD_BASE >> 16), lsl #16
++
++_PayloadLoop:
++  ldp   x2, x3, [x4], #16
++  stp   x2, x3, [x5], #16
++  subs  x6, x6, #16
++  b.ne  _PayloadLoop
++
++_NoPayload:
++#endif
+   ldr   x5, =FD_BASE
+ 
+ _Entry:
+diff --git a/Platforms/Xiaomi/cepheusPkg/DeviceBuild.py b/Platforms/Xiaomi/cepheusPkg/DeviceBuild.py
+index 2178d35..9ff26ca 100644
+--- a/Platforms/Xiaomi/cepheusPkg/DeviceBuild.py
++++ b/Platforms/Xiaomi/cepheusPkg/DeviceBuild.py
+@@ -60,9 +60,9 @@ class SettingsManager (UpdateSettingsManager, SetupSettingsManager, PrEvalSettin
+             RequiredSubmodule ("Binaries", True),
+             RequiredSubmodule ("Common/Mu", True),
+             RequiredSubmodule ("Common/Mu_OEM_Sample", True),
+-            RequiredSubmodule ("Mu_Basecore", True),
++            RequiredSubmodule ("Mu_Basecore", False),
+             RequiredSubmodule ("Silicium-ACPI", True),
+-            RequiredSubmodule ("Silicon/Silicium/OpensslPkg/Library/OpensslLib/openssl", True)
++            RequiredSubmodule ("Silicon/Silicium/OpensslPkg/Library/OpensslLib/openssl", False)
+         ]
+ 
+     def SetArchitectures (self, list_of_requested_architectures):
+diff --git a/Platforms/Xiaomi/cepheusPkg/Include/APRIORI.inc b/Platforms/Xiaomi/cepheusPkg/Include/APRIORI.inc
+index 9ec5bde..1ce9117 100644
+--- a/Platforms/Xiaomi/cepheusPkg/Include/APRIORI.inc
++++ b/Platforms/Xiaomi/cepheusPkg/Include/APRIORI.inc
+@@ -27,14 +27,9 @@ APRIORI DXE {
+   INF Binaries/cepheus/QcomPkg/Drivers/ShmBridgeDxe/ShmBridgeDxeLA.inf
+   INF Binaries/cepheus/QcomPkg/Drivers/TzDxe/ScmDxeLA.inf
+ 
+-  INF MdeModulePkg/Universal/Disk/DiskIoDxe/DiskIoDxe.inf
+-  INF MdeModulePkg/Universal/Disk/PartitionDxe/PartitionDxe.inf
+   INF MdeModulePkg/Universal/Disk/UnicodeCollation/EnglishDxe/EnglishDxe.inf
+ 
+-  INF Binaries/cepheus/QcomPkg/Drivers/SdccDxe/SdccDxe.inf
+-  INF Binaries/cepheus/QcomPkg/Drivers/UFSDxe/UFSDxe.inf
+ 
+-  INF FatPkg/EnhancedFatDxe/Fat.inf
+ 
+   INF Binaries/cepheus/QcomPkg/Drivers/TzDxe/TzDxeLA.inf
+ 
+@@ -73,9 +68,7 @@ APRIORI DXE {
+ 
+   INF MdeModulePkg/Bus/Usb/UsbBusDxe/UsbBusDxe.inf
+   INF MdeModulePkg/Bus/Usb/UsbKbDxe/UsbKbDxe.inf
+-  INF MdeModulePkg/Bus/Usb/UsbMassStorageDxe/UsbMassStorageDxe.inf
+ 
+-  INF Binaries/cepheus/QcomPkg/Drivers/UsbMsdDxe/UsbMsdDxe.inf
+   INF Binaries/cepheus/QcomPkg/Drivers/UsbDeviceDxe/UsbDeviceDxe.inf
+   INF Binaries/cepheus/QcomPkg/Drivers/UsbConfigDxe/UsbConfigDxe.inf
+   INF Binaries/cepheus/QcomPkg/Drivers/TsensDxe/TsensDxe.inf
+diff --git a/Platforms/Xiaomi/cepheusPkg/Include/DXE.inc b/Platforms/Xiaomi/cepheusPkg/Include/DXE.inc
+index 064352a..6b51e0b 100644
+--- a/Platforms/Xiaomi/cepheusPkg/Include/DXE.inc
++++ b/Platforms/Xiaomi/cepheusPkg/Include/DXE.inc
+@@ -41,9 +41,6 @@
+ !endif
+   INF Binaries/cepheus/QcomPkg/Drivers/PdcDxe/PdcDxe.inf
+ 
+-  INF MdeModulePkg/Universal/Disk/DiskIoDxe/DiskIoDxe.inf
+-  INF MdeModulePkg/Universal/Disk/PartitionDxe/PartitionDxe.inf
+-  INF FatPkg/EnhancedFatDxe/Fat.inf
+   INF MdeModulePkg/Universal/Disk/UnicodeCollation/EnglishDxe/EnglishDxe.inf
+ 
+   INF Binaries/cepheus/QcomPkg/Drivers/DALSYSDxe/DALSYSDxe.inf
+@@ -53,8 +50,6 @@
+   INF Binaries/cepheus/QcomPkg/Drivers/GpiDxe/GpiDxe.inf
+   INF Binaries/cepheus/QcomPkg/Drivers/I2CDxe/I2CDxe.inf
+   INF Binaries/cepheus/QcomPkg/Drivers/SPMIDxe/SPMIDxe.inf
+-  INF Binaries/cepheus/QcomPkg/Drivers/SdccDxe/SdccDxe.inf
+-  INF Binaries/cepheus/QcomPkg/Drivers/UFSDxe/UFSDxe.inf
+   INF Binaries/cepheus/QcomPkg/Drivers/TLMMDxe/TLMMDxe.inf
+ 
+ !if $(USE_CUSTOM_DISPLAY_DRIVER) == 1
+@@ -77,9 +72,7 @@
+ 
+   INF MdeModulePkg/Bus/Usb/UsbBusDxe/UsbBusDxe.inf
+   INF MdeModulePkg/Bus/Usb/UsbKbDxe/UsbKbDxe.inf
+-  INF MdeModulePkg/Bus/Usb/UsbMassStorageDxe/UsbMassStorageDxe.inf
+ 
+-  INF Binaries/cepheus/QcomPkg/Drivers/UsbMsdDxe/UsbMsdDxe.inf
+   INF Binaries/cepheus/QcomPkg/Drivers/UsbDeviceDxe/UsbDeviceDxe.inf
+   INF Binaries/cepheus/QcomPkg/Drivers/UsbConfigDxe/UsbConfigDxe.inf
+   INF Binaries/cepheus/QcomPkg/Drivers/HashDxe/HashDxe.inf
+diff --git a/Platforms/Xiaomi/cepheusPkg/Library/ConfigurationMapLib/ConfigurationMapLib.c b/Platforms/Xiaomi/cepheusPkg/Library/ConfigurationMapLib/ConfigurationMapLib.c
+index 7dc23ed..1bb1e60 100644
+--- a/Platforms/Xiaomi/cepheusPkg/Library/ConfigurationMapLib/ConfigurationMapLib.c
++++ b/Platforms/Xiaomi/cepheusPkg/Library/ConfigurationMapLib/ConfigurationMapLib.c
+@@ -26,7 +26,7 @@ gConfigurationDescriptor[] = {
+   {"SecurityFlag", 0xC4},
+   {"TzAppsRegnAddr", 0x87900000},
+   {"TzAppsRegnSize", 0x03E00000},
+-  {"EnableLogFsSyncInRetail", 0x1},
++  {"EnableLogFsSyncInRetail", 0x0},
+   {"EnableSecurityHoleForSplashPartition", 0x1},
+   {"ShmBridgememSize", 0xA00000 },
+   {"EnableMultiThreading", 1},
+diff --git a/Platforms/Xiaomi/cepheusPkg/Library/MemoryMapLib/MemoryMapLib.c b/Platforms/Xiaomi/cepheusPkg/Library/MemoryMapLib/MemoryMapLib.c
+index b6cd74e..d704c53 100644
+--- a/Platforms/Xiaomi/cepheusPkg/Library/MemoryMapLib/MemoryMapLib.c
++++ b/Platforms/Xiaomi/cepheusPkg/Library/MemoryMapLib/MemoryMapLib.c
+@@ -37,6 +37,7 @@ gMemoryDescriptor[] = {
+   {"Info Blk",           0x9FFFF000, 0x00001000, AddMem, SYS_MEM, SYS_MEM_CAP, RtData, WRITE_BACK_XN},
+   {"MPSS_EFS",           0xC0000000, 0x00300000, AddMem, SYS_MEM, SYS_MEM_CAP, Reserv, UNCACHED_UNBUFFERED_XN},
+   {"DXE Heap",           0xC0300000, 0x04500000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN},
++  {"HakiOS XNUP",        0xF0000000, 0x04000000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_BACK_XN},
+ 
+   // Other Memory Regions
+   {"AOP_SS_MSG_RAM",     0x0C300000, 0x00100000, NoHob,  MMAP_IO, INITIALIZED, Conv,   NS_DEVICE},
+diff --git a/Platforms/Xiaomi/cepheusPkg/cepheus.fdf b/Platforms/Xiaomi/cepheusPkg/cepheus.fdf
+index 36061c8..cf0f65c 100644
+--- a/Platforms/Xiaomi/cepheusPkg/cepheus.fdf
++++ b/Platforms/Xiaomi/cepheusPkg/cepheus.fdf
+@@ -102,7 +102,7 @@ READ_LOCK_STATUS   = TRUE
+   #  SECTION UI = "DeviceTreeBlob"
+   #}
+ 
+-  !include QcomPkg/Extra.fdf.inc
++  !include SiliciumPkg/Extra.fdf.inc
+ 
+ [FV.FVMAIN_COMPACT]
+ FvAlignment        = 8
+diff --git a/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManager.c b/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManager.c
+index 9b18ddb..605dec8 100644
+--- a/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManager.c
++++ b/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManager.c
+@@ -22,6 +22,7 @@
+ #include <Configuration/BootDevices.h>
+ 
+ #include "BootManager.h"
++#include "XnuLoader.h"
+ 
+ //
+ // Global Variables
+@@ -124,6 +125,9 @@ PlatformBootManagerAfterConsole ()
+ 
+   // Execute Secondary After Console
+   DeviceBootManagerAfterConsole ();
++
++  // Start the RAM payload after GOP and the platform console are ready.
++  XnuLoaderMain ();
+ }
+ 
+ VOID
+diff --git a/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManagerLib.inf b/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManagerLib.inf
+index 2310dc6..4e3bbeb 100644
+--- a/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManagerLib.inf
++++ b/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManagerLib.inf
+@@ -14,6 +14,7 @@
+ 
+ [Sources]
+   BootManager.c
++  XnuLoader.c
+   KeyCallback.c
+ 
+ [Packages]
+@@ -37,6 +38,8 @@
+   BootGraphicsLib
+   DevicePathLib
+   PrintLib
++  BaseLib
++  BaseMemoryLib
+ 
+ [Pcd]
+   gEfiMdePkgTokenSpaceGuid.PcdPlatformBootTimeOut
+@@ -48,3 +51,5 @@
+   gKeypadDeviceProtocolGuid
+   gEfiGraphicsOutputProtocolGuid
+   gEfiSimpleTextInputExProtocolGuid
++  gEfiBlockIoProtocolGuid
++  gEfiPartitionInfoProtocolGuid
+diff --git a/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/XnuLoader.c b/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/XnuLoader.c
+new file mode 100644
+index 0000000..55746fd
+--- /dev/null
++++ b/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/XnuLoader.c
+@@ -0,0 +1,61 @@
++/**
++  Hand off the XNUP payload to the HakiOS loader without accessing storage.
++
++  Based on the HakiOS XnuLoader for Mu-Silicium.
++  SPDX-License-Identifier: BSD-2-Clause-Patent
++**/
++
++#include <Uefi.h>
++#include <Library/BaseLib.h>
++#include <Library/UefiBootServicesTableLib.h>
++
++#include "XnuLoader.h"
++
++STATIC
++EFI_STATUS
++StartPayloadLoader (VOID)
++{
++  CONST XNU_PAYLOAD_HEADER *Header = (CONST XNU_PAYLOAD_HEADER *)(UINTN)XNU_PAYLOAD_BASE;
++  CONST UINT8 *Cursor;
++  UINTN Remaining;
++
++  if (Header->Magic != XNU_PAYLOAD_MAGIC || Header->Size > XNU_PAYLOAD_MAX_SIZE - sizeof (*Header)) {
++    return EFI_NOT_FOUND;
++  }
++
++  Cursor = (CONST UINT8 *)(Header + 1);
++  Remaining = Header->Size;
++  while (Remaining >= sizeof (XNU_PAYLOAD_ENTRY)) {
++    CONST XNU_PAYLOAD_ENTRY *Entry = (CONST XNU_PAYLOAD_ENTRY *)Cursor;
++    UINTN PaddedSize = ALIGN_VALUE ((UINTN)Entry->Size, 16);
++
++    if (Entry->Name[0] == 0) {
++      break;
++    }
++    if (PaddedSize > Remaining - sizeof (*Entry)) {
++      return EFI_COMPROMISED_DATA;
++    }
++    if (AsciiStrnCmp (Entry->Name, "loader.efi", sizeof (Entry->Name)) == 0) {
++      EFI_HANDLE Handle;
++      EFI_STATUS Status = gBS->LoadImage (FALSE, gImageHandle, NULL, (VOID *)(Entry + 1), Entry->Size, &Handle);
++
++      if (EFI_ERROR (Status)) {
++        return Status;
++      }
++      return gBS->StartImage (Handle, NULL, NULL);
++    }
++    Cursor += sizeof (*Entry) + PaddedSize;
++    Remaining -= sizeof (*Entry) + PaddedSize;
++  }
++  return EFI_NOT_FOUND;
++}
++
++VOID
++XnuLoaderMain (VOID)
++{
++  EFI_STATUS Status = StartPayloadLoader ();
++
++  if (EFI_ERROR (Status) && gST->ConOut != NULL) {
++    gST->ConOut->OutputString (gST->ConOut, L"HakiOS: XNUP loader did not start.\r\n");
++  }
++}
+diff --git a/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/XnuLoader.h b/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/XnuLoader.h
+new file mode 100644
+index 0000000..eb6c41e
+--- /dev/null
++++ b/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/XnuLoader.h
+@@ -0,0 +1,28 @@
++#ifndef _XNU_LOADER_H_
++#define _XNU_LOADER_H_
++
++//
++// The boot shim copies everything appended after the UEFI FD to this address.
++// The region is marked reserved in the device memory map.
++//
++#define XNU_PAYLOAD_BASE      0xF0000000ULL
++#define XNU_PAYLOAD_MAX_SIZE  0x04000000ULL
++#define XNU_PAYLOAD_MAGIC     0x50554E58 // "XNUP"
++
++typedef struct {
++  UINT32 Magic;
++  UINT32 Size;
++} XNU_PAYLOAD_HEADER;
++
++// The header is followed by entries; an empty name ends the list.
++typedef struct {
++  CHAR8  Name[16];
++  UINT32 Size;
++  UINT32 Reserved;
++  // UINT8 Data[Size], padded to 16 bytes
++} XNU_PAYLOAD_ENTRY;
++
++VOID
++XnuLoaderMain (VOID);
++
++#endif /* _XNU_LOADER_H_ */
+diff --git a/Silicon/Silicium/SiliciumPkg/Sec/Sec.c b/Silicon/Silicium/SiliciumPkg/Sec/Sec.c
+index 8d586b3..511fc76 100644
+--- a/Silicon/Silicium/SiliciumPkg/Sec/Sec.c
++++ b/Silicon/Silicium/SiliciumPkg/Sec/Sec.c
+@@ -44,7 +44,7 @@ PrintFirmwareVersion (VOID)
+ 
+   // Print UEFI Version Message
+   DEBUG ((EFI_D_WARN, "\n"));
+-  DEBUG ((EFI_D_WARN, "Project Silicium for %a %a\n",            FixedPcdGetPtr (PcdSmbiosSystemManufacturer), FixedPcdGetPtr (PcdSmbiosSystemModel)));
++  DEBUG ((EFI_D_WARN, "HakiOS UEFI (Mu-Silicium) for %a %a\n",            FixedPcdGetPtr (PcdSmbiosSystemManufacturer), FixedPcdGetPtr (PcdSmbiosSystemModel)));
+   DEBUG ((EFI_D_WARN, "Firmware Version %s Build at %a on %a\n", PcdGetPtr (PcdFirmwareVersionString), __TIME__, __DATE__));
+   DEBUG ((EFI_D_WARN, "\n"));
+ }
+diff --git a/Silicon/Silicium/SiliciumPkg/SiliciumPkg.dsc.inc b/Silicon/Silicium/SiliciumPkg/SiliciumPkg.dsc.inc
+index 00ec09e..a936a7b 100644
+--- a/Silicon/Silicium/SiliciumPkg/SiliciumPkg.dsc.inc
++++ b/Silicon/Silicium/SiliciumPkg/SiliciumPkg.dsc.inc
+@@ -36,7 +36,7 @@
+   # Firmware Details
+   #
+   gEfiMdeModulePkgTokenSpaceGuid.PcdFirmwareVersionString|L"4.0"
+-  gEfiMdeModulePkgTokenSpaceGuid.PcdFirmwareVendor|L"Project Silicium"
++  gEfiMdeModulePkgTokenSpaceGuid.PcdFirmwareVendor|L"HakiOS"
+ 
+   #
+   # Memory

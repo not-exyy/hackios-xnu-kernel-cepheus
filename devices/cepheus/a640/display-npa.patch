@@ -1,0 +1,14 @@
+--- a/loader.c
++++ b/loader.c
+@@ -62 +62 @@
+-#include "ufs-npa-available.h"
++#include "display-npa.h"
+--- a/src/commands.c
++++ b/src/commands.c
+@@ -22,2 +22,4 @@
+-			if (str_eq(var, "npa-available")) {
+-				ufs_npa_available();
++			if (str_eq(var, "display-npa")) {
++				display_npa(0);
++			} else if (str_eq(var, "display-arc")) {
++				display_npa(1);

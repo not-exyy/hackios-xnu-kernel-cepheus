@@ -1,0 +1,10 @@
+--- a/board/qualcomm/hakios-cepheus.env
++++ b/board/qualcomm/hakios-cepheus.env
+@@ -1,6 +1,7 @@
+ /* HakiOS's U-Boot on the POCO X5 Pro (cepheus): board/qualcomm/qcom-phone.env with HakiOS's boot first */
+ bootdelay=0
+ bootretry=1
++hakios_status=0
+ stdin=serial,button-kbd
+ stdout=serial,vidconsole
+ stderr=serial,vidconsole

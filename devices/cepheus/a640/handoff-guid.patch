@@ -1,0 +1,23 @@
+--- a/loader.c
++++ b/loader.c
+@@ -58,6 +58,7 @@
+ #include "src/dsu.c"              /* the Darwin system image as an Android DSU image ("oem dsu") */
+ #include "src/download.c"         /* where a download over USB goes, and how much of it fits */
+ #include "src/gpt_snapshot.c"     /* read-only primary/backup GPT export; never repairs a table */
++#include "handoff-guid.h"
+ #include "src/commands.c"         /* the commands taken over USB */
+ #include "src/ramfb.c"            /* QEMU's display in the shape of the phone's screen */
+ 
+--- a/src/commands.c
++++ b/src/commands.c
+@@ -19,7 +19,9 @@
+ 			fb_reply("OKAY", "");
+ 		} else if (starts_with(cmd, "getvar:")) {
+ 			const char *var = cmd + 7;
+-			if (str_eq(var, "product")) {
++			if (str_eq(var, "handoff-guid")) {
++				handoff_query();
++			} else if (str_eq(var, "product")) {
+ 				fb_reply("OKAY", "xnuloader");
+ 			} else if (str_eq(var, "board")) {
+ 				/* the board it took itself for (its framebuffer; /chosen/darwin-board), for the host to compare */

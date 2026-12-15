@@ -1,0 +1,13 @@
+{
+  "kit": "build/cepheus-a640-vayu-port/native-ca-continuous-ufs-20261213-kit",
+  "manifest_sha256": "742664ae6a51098e8c0d09e7db047cd386d1762d97a2ec2bd78557c7f4aea898",
+  "touchscreen": 1,
+  "interactive": true,
+  "hardware_validation": "Mi 9 24B156: GPU, RX2 and UFS active after 456 seconds. Orderly stop saved generation 8; both archive CRCs, GPT and boundary checks passed.",
+  "limitation": "Only the HakiOS data archive slots accept writes. Physical speaker output is disabled (sound=0).",
+  "verified_hardware_run": "build/cepheus-a640-vayu-port/native-ca-continuous-ufs-20261213-phone/result.json",
+  "verified_touch_run": "build/cepheus-a640-vayu-port/native-ca-buttons-audio-shadow-20261213-phone/interactive-verified.json",
+  "persistent_data": true,
+  "verified_storage_run": "build/cepheus-a640-vayu-port/native-ca-continuous-ufs-20261213-phone/cold-audit/var-slots.json",
+  "verified_duration_run": "build/cepheus-a640-vayu-port/native-ca-continuous-ufs-20261213-phone/extended-runtime.json"
+}

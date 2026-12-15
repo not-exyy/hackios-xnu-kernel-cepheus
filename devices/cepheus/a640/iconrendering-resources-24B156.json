@@ -1,0 +1,22 @@
+{
+  "build": "24B156",
+  "bundle": "/System/Library/PrivateFrameworks/IconRendering.framework",
+  "files": {
+    "Info.plist": {
+      "bytes": 732,
+      "sha256": "50571b89700d407fd3624e2af789484536e4d7da1241eafd1d2f13e613d8293f"
+    },
+    "_CodeSignature/CodeResources": {
+      "bytes": 2467,
+      "sha256": "3c727b0f043e463c0227db49cef54c5567715986d08a46c98923c9bb73585e5a"
+    },
+    "binary.metallib": {
+      "bytes": 20064,
+      "sha256": "65062b672689e19755ea418c1b7281bf116afb15bfbc76e5d329b75923228041"
+    },
+    "default.metallib": {
+      "bytes": 95984,
+      "sha256": "f54fbe73ecc8c42bc53f6c80fcd4e524b0206e5791655b76491a160a4e6e1349"
+    }
+  }
+}

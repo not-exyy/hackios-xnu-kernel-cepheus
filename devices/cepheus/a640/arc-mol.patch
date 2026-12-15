@@ -1,0 +1,93 @@
+--- a/drivers/board/adreno.c
++++ b/drivers/board/adreno.c
+@@ -420,11 +420,41 @@
+ 	return covered;
+ }
+ 
++/* AOP publishes minimum operational levels as little-endian auxiliary data.
++ * Some firmware tables expose these under a separate slave with address zero.
++ * Walk each aligned, bounded table without using a resource address as MMIO. */
++static void
++adreno640_report_mol(const struct cmd_db_header *db, uint32_t size)
++{
++	static const char names[][8] = { "cx.mol", "mx.mol" };
++	for (unsigned k = 0; k < 2; k++) {
++		unsigned found = 0;
++		for (unsigned s = 0; s < CMD_DB_SLAVES; s++) {
++			if (!db->slave[s].id || db->slave[s].count > CMD_DB_MOST_ENTRIES ||
++			    db->slave[s].header_offset % __alignof__(struct cmd_db_entry))
++				continue;
++			for (unsigned j = 0; j < db->slave[s].count; j++) {
++				const struct cmd_db_entry *e = hakios_cmd_db_entry(db, size, s, j);
++				if (!e || memcmp(e->id, names[k], sizeof(e->id)))
++					continue;
++				unsigned bytes = 0;
++				const uint8_t *raw = hakios_cmd_db_data(db, size, s, e, &bytes);
++				if (!raw || bytes != 2)
++					continue;
++				found++;
++				printf("adreno: A640 %s slave=%u address=%#x aux_u16=%u\n",
++				    names[k], db->slave[s].id, e->address, raw[0] | ((unsigned)raw[1] << 8));
++			}
++		}
++		printf("adreno: A640 %s valid entries=%u\n", names[k], found);
++	}
++}
++
+ /* The vendor DT describes the SM8150 command-database address and length
+  * registers. Linux sm8150.dtsi reserves 128 KiB at 0x85f20000 for the
+  * data. Check both sources before mapping any byte of the reported range. */
+ static bool
+-adreno640_probe_rpmh(uint32_t addresses[A640_ARC_COUNT], struct a640_arc_rail *rails)
++adreno640_probe_rpmh(uint32_t addresses[A640_ARC_COUNT], struct a640_arc_rail *rails, bool report_mol)
+ {
+ 	const vm_offset_t descriptor = 0x0c3f000c;
+ 	const vm_offset_t offset = descriptor & PAGE_MASK;
+@@ -449,7 +479,10 @@
+ 		printf("adreno: could not map the SM8150 command database\n");
+ 		return false;
+ 	}
+-	bool covered = adreno640_arc_levels((const struct cmd_db_header *)(base + data_offset), size, addresses, rails);
++	const struct cmd_db_header *db = (const struct cmd_db_header *)(base + data_offset);
++	bool covered = adreno640_arc_levels(db, size, addresses, rails);
++	if (covered && report_mol)
++		adreno640_report_mol(db, size);
+ 	ml_io_unmap(base, length);
+ 	printf("adreno: A640 ARC coverage for the reference OPPs: %s\n", covered ? "confirmed" : "unavailable");
+ 	return covered;
+@@ -462,7 +495,7 @@
+ 	static const char *const names[A640_ARC_COUNT] = { "gfx.lvl", "cx.lvl", "mx.lvl" };
+ 	struct a640_arc_rail rails[A640_ARC_COUNT];
+ 	struct hfi_perf_table perf;
+-	if (!adreno640_probe_rpmh(NULL, rails) || !adreno640_build_perf(rails, &perf)) {
++	if (!adreno640_probe_rpmh(NULL, rails, false) || !adreno640_build_perf(rails, &perf)) {
+ 		printf("adreno: A640 HFI plan unavailable\n");
+ 		return;
+ 	}
+@@ -602,12 +635,15 @@
+ 		}
+ 	}
+ 	if (hfi_plan) {
+-		adreno640_report_perf();
++		if (hfi_plan == 2)
++			adreno640_probe_rpmh(NULL, NULL, true);
++		else
++			adreno640_report_perf();
+ 		return;
+ 	}
+ 	if (rsc_state) {
+ 		uint32_t addresses[A640_ARC_COUNT] = { 0 };
+-		if (adreno640_probe_rpmh(addresses, NULL)) {
++		if (adreno640_probe_rpmh(addresses, NULL, false)) {
+ 			adreno640_rsc_state(addresses[A640_ARC_CX], addresses[A640_ARC_MX]);
+ 		}
+ 		return;
+@@ -635,7 +671,7 @@
+ 	if (cx_trial || gmu_clocks || gmu_parent) {
+ 		enum a640_cx_test test = gmu_parent ? A640_CX_PARENT : (gmu_clocks ? A640_CX_ROOT : A640_CX_ONLY);
+ 		adreno640_cx_trial(base + (GCC_GPU_CFG_AHB_CBCR - page), test);
+-	} else if (requested >= 2 && adreno640_probe_rpmh(NULL, NULL) && requested == 3) {
++	} else if (requested >= 2 && adreno640_probe_rpmh(NULL, NULL, false) && requested == 3) {
+ 		adreno640_test_axi_clock(base + (GCC_DDRSS_GPU_AXI_CBCR - page));
+ 	}
+ 	ml_io_unmap(base, length);

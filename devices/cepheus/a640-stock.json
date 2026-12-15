@@ -1,0 +1,381 @@
+{
+  "rom": {
+    "build": "V12.5.1.0.RFAMIXM",
+    "fingerprint": "Xiaomi/cepheus/cepheus:11/RKQ1.200826.002/V12.5.1.0.RFAMIXM:user/release-keys",
+    "url": "https://cdnorg.d.miui.com/V12.5.1.0.RFAMIXM/miui_CEPHEUSGlobal_V12.5.1.0.RFAMIXM_54d23f235e_11.0.zip",
+    "bytes": 2565214234,
+    "members": [
+      {
+        "path": "META-INF/com/android/metadata",
+        "data_offset": 63,
+        "compressed_bytes": 310,
+        "compression": 0,
+        "bytes": 310,
+        "zip_crc32": "0xa8cd79ad",
+        "sha256": "9928a26366373a7a2edc608ee2a92fd4379928083a7c9d6538162fe3cdf6b532"
+      },
+      {
+        "path": "boot.img",
+        "data_offset": 2441550416,
+        "compressed_bytes": 19085065,
+        "compression": 8,
+        "bytes": 134217728,
+        "zip_crc32": "0x35a83cf4",
+        "sha256": "723e9675359394158d2a5f876fd58861f7d8bba3e4aca275a3d2363d20b13589"
+      },
+      {
+        "path": "firmware-update/dtbo.img",
+        "data_offset": 2559169983,
+        "compressed_bytes": 831596,
+        "compression": 8,
+        "bytes": 33554432,
+        "zip_crc32": "0xead9f131",
+        "sha256": "2f5f987d91c4987b0c0f975f612be28f88f0e7a7de3854d8a9142faa49ef3062"
+      },
+      {
+        "path": "vendor.new.dat.br",
+        "data_offset": 1700433810,
+        "compressed_bytes": 740023744,
+        "compression": 0,
+        "bytes": 740023744,
+        "zip_crc32": "0x54201777",
+        "sha256": "5773faba25e51116c48e3f79d66cef9f9979209fb17d7b90172332679f45cc29"
+      },
+      {
+        "path": "vendor.transfer.list",
+        "data_offset": 2565203176,
+        "compressed_bytes": 2343,
+        "compression": 8,
+        "bytes": 7615,
+        "zip_crc32": "0x61b6f6f7",
+        "sha256": "008638f99103d3137fec0fb390f05e06061504be128c507d4b10b0c7f71dd48c"
+      }
+    ]
+  },
+  "device_tree": {
+    "inputs": [
+      {
+        "member": "boot.img",
+        "offset": 42487861,
+        "bytes": 499823,
+        "sha256": "2a1ec87b98bf1c63f6f0a0fc3c5755b5503a701fb3b69184613069bb06d58db4",
+        "output": "sm8150-v2.dtb"
+      },
+      {
+        "member": "dtbo.img",
+        "offset": 1559096,
+        "bytes": 274034,
+        "sha256": "a774be19a7920b0920cb4afcb47fbb3e2e18c798adc7affb9dfc18d12d356936",
+        "output": "cepheus-overlay.dtb"
+      }
+    ],
+    "properties": [
+      {
+        "node": "/",
+        "key": "model",
+        "type": "s",
+        "value": "Qualcomm Technologies, Inc. SM8150 v2 SoC"
+      },
+      {
+        "node": "/",
+        "key": "qcom,msm-id",
+        "type": "x",
+        "value": "153 20000"
+      },
+      {
+        "node": "/soc/qcom,kgsl-3d0@2C00000",
+        "key": "compatible",
+        "type": "s",
+        "value": "qcom,kgsl-3d0 qcom,kgsl-3d"
+      },
+      {
+        "node": "/soc/qcom,kgsl-3d0@2C00000",
+        "key": "status",
+        "type": "s",
+        "value": "ok"
+      },
+      {
+        "node": "/soc/qcom,kgsl-3d0@2C00000",
+        "key": "reg-names",
+        "type": "s",
+        "value": "kgsl_3d0_reg_memory cx_dbgc qdss_gfx qfprom_memory"
+      },
+      {
+        "node": "/soc/qcom,kgsl-3d0@2C00000",
+        "key": "interrupt-names",
+        "type": "s",
+        "value": "kgsl_3d0_irq"
+      },
+      {
+        "node": "/soc/qcom,kgsl-3d0@2C00000",
+        "key": "clock-names",
+        "type": "s",
+        "value": "rbbmtimer_clk mem_clk mem_iface_clk gmu_clk gpu_cc_ahb l3_vote"
+      },
+      {
+        "node": "/soc/qcom,kgsl-3d0@2C00000",
+        "key": "regulator-names",
+        "type": "s",
+        "value": "vddcx vdd"
+      },
+      {
+        "node": "/soc/qcom,kgsl-3d0@2C00000",
+        "key": "qcom,chipid",
+        "type": "x",
+        "value": "6040001"
+      },
+      {
+        "node": "/soc/qcom,kgsl-3d0@2C00000",
+        "key": "reg",
+        "type": "x",
+        "value": "2c00000 40000 2c61000 800 6900000 44000 780000 6fff"
+      },
+      {
+        "node": "/soc/qcom,kgsl-3d0@2C00000",
+        "key": "interrupts",
+        "type": "x",
+        "value": "0 12c 0"
+      },
+      {
+        "node": "/soc/qcom,kgsl-3d0@2C00000",
+        "key": "qcom,highest-bank-bit",
+        "type": "x",
+        "value": "f"
+      },
+      {
+        "node": "/soc/qcom,kgsl-3d0@2C00000",
+        "key": "qcom,ubwc-mode",
+        "type": "x",
+        "value": "3"
+      },
+      {
+        "node": "/soc/qcom,gmu@0x2C6A000",
+        "key": "reg-names",
+        "type": "s",
+        "value": "kgsl_gmu_reg kgsl_gmu_pdc_cfg kgsl_gmu_pdc_seq"
+      },
+      {
+        "node": "/soc/qcom,gmu@0x2C6A000",
+        "key": "interrupt-names",
+        "type": "s",
+        "value": "kgsl_hfi_irq kgsl_gmu_irq"
+      },
+      {
+        "node": "/soc/qcom,gmu@0x2C6A000",
+        "key": "clock-names",
+        "type": "s",
+        "value": "gmu_clk cxo_clk axi_clk memnoc_clk gpu_cc_ahb"
+      },
+      {
+        "node": "/soc/qcom,gmu@0x2C6A000",
+        "key": "regulator-names",
+        "type": "s",
+        "value": "vddcx vdd"
+      },
+      {
+        "node": "/soc/qcom,gmu@0x2C6A000",
+        "key": "reg",
+        "type": "x",
+        "value": "2c6a000 30000 b290000 10000 b490000 10000"
+      },
+      {
+        "node": "/soc/qcom,gmu@0x2C6A000",
+        "key": "interrupts",
+        "type": "x",
+        "value": "0 130 0 0 131 0"
+      },
+      {
+        "node": "/soc/kgsl-smmu@0x02ca0000",
+        "key": "compatible",
+        "type": "s",
+        "value": "qcom,qsmmu-v500"
+      },
+      {
+        "node": "/soc/kgsl-smmu@0x02ca0000",
+        "key": "reg-names",
+        "type": "s",
+        "value": "base tcu-base"
+      },
+      {
+        "node": "/soc/kgsl-smmu@0x02ca0000",
+        "key": "clock-names",
+        "type": "s",
+        "value": "gcc_gpu_memnoc_gfx_clk gcc_gpu_snoc_dvm_gfx_clk gpu_cc_ahb_clk"
+      },
+      {
+        "node": "/soc/kgsl-smmu@0x02ca0000",
+        "key": "reg",
+        "type": "x",
+        "value": "2ca0000 10000 2cc2000 20"
+      },
+      {
+        "node": "/soc/qcom,kgsl-iommu@0x02CA0000/gfx3d_user",
+        "key": "compatible",
+        "type": "s",
+        "value": "qcom,smmu-kgsl-cb"
+      },
+      {
+        "node": "/soc/qcom,kgsl-iommu@0x02CA0000/gfx3d_user",
+        "key": "iommus",
+        "type": "x",
+        "value": "249 0 401"
+      },
+      {
+        "node": "/soc/qcom,kgsl-iommu@0x02CA0000/gfx3d_secure",
+        "key": "compatible",
+        "type": "s",
+        "value": "qcom,smmu-kgsl-cb"
+      },
+      {
+        "node": "/soc/qcom,kgsl-iommu@0x02CA0000/gfx3d_secure",
+        "key": "iommus",
+        "type": "x",
+        "value": "249 2 400"
+      },
+      {
+        "node": "/soc/qcom,gmu@0x2C6A000/gmu_user",
+        "key": "compatible",
+        "type": "s",
+        "value": "qcom,smmu-gmu-user-cb"
+      },
+      {
+        "node": "/soc/qcom,gmu@0x2C6A000/gmu_user",
+        "key": "iommus",
+        "type": "x",
+        "value": "249 4 400"
+      },
+      {
+        "node": "/soc/qcom,gmu@0x2C6A000/gmu_kernel",
+        "key": "compatible",
+        "type": "s",
+        "value": "qcom,smmu-gmu-kernel-cb"
+      },
+      {
+        "node": "/soc/qcom,gmu@0x2C6A000/gmu_kernel",
+        "key": "iommus",
+        "type": "x",
+        "value": "249 5 400"
+      },
+      {
+        "node": "/reserved-memory/pil_gpu_region@98f15000",
+        "key": "reg",
+        "type": "x",
+        "value": "0 98f15000 0 2000"
+      },
+      {
+        "node": "/soc/qcom,gpucc",
+        "key": "compatible",
+        "type": "s",
+        "value": "qcom,gpucc-sm8150 syscon"
+      },
+      {
+        "node": "/soc/qcom,gpucc",
+        "key": "reg",
+        "type": "x",
+        "value": "2c90000 9000"
+      },
+      {
+        "node": "/soc/qcom,gdsc@0x2c9106c",
+        "key": "regulator-name",
+        "type": "s",
+        "value": "gpu_cx_gdsc"
+      },
+      {
+        "node": "/soc/qcom,gdsc@0x2c9106c",
+        "key": "reg",
+        "type": "x",
+        "value": "2c9106c 4"
+      },
+      {
+        "node": "/soc/qcom,gdsc@0x2c9100c",
+        "key": "regulator-name",
+        "type": "s",
+        "value": "gpu_gx_gdsc"
+      },
+      {
+        "node": "/soc/qcom,gdsc@0x2c9100c",
+        "key": "reg",
+        "type": "x",
+        "value": "2c9100c 4"
+      }
+    ]
+  },
+  "firmware": [
+    {
+      "path": "firmware/a630_sqe.fw",
+      "bytes": 32304,
+      "sha256": "a0e1b583f620fabe32729ce367959d1960638663244d7d0cfc21b9a5215a018b",
+      "kgsl_version_word_le_at_offset_4": "0x16ee190"
+    },
+    {
+      "path": "firmware/a640_gmu.bin",
+      "bytes": 37680,
+      "sha256": "3ff0c02708bbe78641db887fa62f3a7f9337934d0c2ce0b961ef7c43172591d2"
+    },
+    {
+      "path": "firmware/a640_zap.b00",
+      "bytes": 148,
+      "sha256": "c9e39868fb6edcc30fc3574657f10dd1dfe22c9cd79e53de213a69703582091f"
+    },
+    {
+      "path": "firmware/a640_zap.b01",
+      "bytes": 6712,
+      "sha256": "49888e296b6e15baaddaaeb40eeb1340c8fa1e87c27eecc5b3b86a7d2486593b"
+    },
+    {
+      "path": "firmware/a640_zap.b02",
+      "bytes": 1968,
+      "sha256": "e24a4f483b71ea19715910f01e1abf94280756df731cad05df48fd7714e34198"
+    },
+    {
+      "path": "firmware/a640_zap.elf",
+      "bytes": 14256,
+      "sha256": "74a948e84f0aac830b314ed05d26006b3571c9a3f90600c708ca76c25612660d"
+    },
+    {
+      "path": "firmware/a640_zap.mdt",
+      "bytes": 6860,
+      "sha256": "7647178165d4fb23eb31e6c13fb937768a893bf494872b41d98cb2e6f226498f"
+    }
+  ],
+  "inspection": {
+    "sqe_kgsl_version_word": "0x16ee190",
+    "gmu_core_version_word": "0x20000105",
+    "gmu_core_major_minor_step": [
+      2,
+      0,
+      261
+    ],
+    "gmu_blocks": [
+      {
+        "address": "0x0",
+        "bytes": 48
+      },
+      {
+        "address": "0x200",
+        "bytes": 320
+      },
+      {
+        "address": "0x400",
+        "bytes": 14524
+      },
+      {
+        "address": "0x4000",
+        "bytes": 14936
+      },
+      {
+        "address": "0x40000",
+        "bytes": 6944
+      },
+      {
+        "address": "0x43fe0",
+        "bytes": 20
+      },
+      {
+        "address": "0x57000",
+        "bytes": 776
+      }
+    ],
+    "zap_split_matches_elf_mdt_and_sha384_table": true
+  }
+}

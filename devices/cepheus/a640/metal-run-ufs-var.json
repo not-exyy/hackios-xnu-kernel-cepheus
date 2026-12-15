@@ -1,0 +1,12 @@
+{
+  "kit": "build/cepheus-a640-vayu-port/native-ca-quiet-guard-var-20261213-kit",
+  "manifest_sha256": "83c7f4119d125cc3705c134b8405c3a9c63383c4a348044dd71fcace2cf48f06",
+  "touchscreen": 1,
+  "interactive": true,
+  "persistent_data": true,
+  "verified_hardware_run": "build/cepheus-a640-vayu-port/native-ca-quiet-guard-var-20261213-phone/result.json",
+  "verified_storage_run": "build/cepheus-a640-vayu-port/native-ca-quiet-guard-var-20261213-phone/postwrite/var-slots.json",
+  "verified_touch_run": "build/cepheus-a640-vayu-port/native-ca-buttons-audio-shadow-20261213-phone/interactive-verified.json",
+  "hardware_validation": "On Mi 9 the guarded restore accepted generation 4, saved generation 5, and passed the independent cold CRC and GPT checks. RX2 and Metal remained active with the USB status overlay disabled.",
+  "limitation": "Experimental persistence. Home icon artifacts remain. Physical speaker output is disabled (sound=0)."
+}

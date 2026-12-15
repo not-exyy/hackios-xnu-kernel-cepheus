@@ -1,0 +1,279 @@
+diff --git a/drivers/board/adreno.c b/drivers/board/adreno.c
+--- a/drivers/board/adreno.c
++++ b/drivers/board/adreno.c
+@@ -534,18 +534,19 @@
+ 	};
+ 	const struct hakios_board *board = hakios_board();
+ 	uint32_t inventory = 0, socinfo = 0, firmware = 0, pas_caps = 0, requested = 0, start = 0;
+-	uint32_t rsc_state = 0, hfi_plan = 0, cx_trial = 0;
++	uint32_t rsc_state = 0, hfi_plan = 0, cx_trial = 0, gmu_clocks = 0;
+ 
+ 	PE_parse_boot_argn("adreno_profile", &inventory, sizeof(inventory));
+ 	PE_parse_boot_argn("adreno_socinfo", &socinfo, sizeof(socinfo));
+ 	PE_parse_boot_argn("adreno_firmware", &firmware, sizeof(firmware));
+ 	PE_parse_boot_argn("adreno_pas_caps", &pas_caps, sizeof(pas_caps));
++	PE_parse_boot_argn("adreno_gmu_clocks", &gmu_clocks, sizeof(gmu_clocks));
+ 	PE_parse_boot_argn("adreno_cx_trial", &cx_trial, sizeof(cx_trial));
+ 	PE_parse_boot_argn("adreno_hfi_plan", &hfi_plan, sizeof(hfi_plan));
+ 	PE_parse_boot_argn("adreno_rsc_state", &rsc_state, sizeof(rsc_state));
+ 	PE_parse_boot_argn("adreno", &requested, sizeof(requested));
+ 	PE_parse_boot_argn("gpu", &start, sizeof(start));
+-	if (!inventory && !socinfo && !firmware && !pas_caps && !rsc_state && !hfi_plan && !cx_trial && !requested && !start) {
++	if (!inventory && !socinfo && !firmware && !pas_caps && !rsc_state && !hfi_plan && !cx_trial && !gmu_clocks && !requested && !start) {
+ 		return;
+ 	}
+ 	if (strcmp(board->name, "cepheus") || strcmp(board->soc, "sm8150") ||
+@@ -556,10 +557,11 @@
+ 	printf("adreno: cepheus reference profile: A640 Gen2, chip %#x, GMEM %u bytes, SQE %s, GMU %s, ZAP %s\n",
+ 	    adreno640_cepheus.chip_id, adreno640_cepheus.gmem_bytes, adreno640_cepheus.sqe,
+ 	    adreno640_cepheus.gmu, adreno640_cepheus.zap);
+-	if (cx_trial) {
++	if (cx_trial || gmu_clocks) {
+ 		uint32_t metal = 0;
+ 		PE_parse_boot_argn("metal", &metal, sizeof(metal));
+-		if (cx_trial != 1 || start || metal || requested || socinfo || inventory || firmware || pas_caps || rsc_state || hfi_plan) {
++		if (cx_trial > 1 || gmu_clocks > 1 || (cx_trial && gmu_clocks) || start || metal ||
++		    requested || socinfo || inventory || firmware || pas_caps || rsc_state || hfi_plan) {
+ 			printf("adreno: A640 CX trial requires an isolated diagnostic boot\n");
+ 			return;
+ 		}
+@@ -576,7 +578,7 @@
+ 		adreno640_probe_pas_caps();
+ 		return;
+ 	}
+-	if (inventory || (!socinfo && !rsc_state && !hfi_plan && !cx_trial && requested == 0)) {
++	if (inventory || (!socinfo && !rsc_state && !hfi_plan && !cx_trial && !gmu_clocks && requested == 0)) {
+ 		return;
+ 	}
+ 	if (board->clocks.gcc != 0x00100000) {
+@@ -585,6 +587,15 @@
+ 	}
+ 	if (!adreno640_socinfo() || socinfo) {
+ 		return;
++	}
++	if (gmu_clocks) {
++		uint64_t size = 0;
++		int disk = -1;
++		if (!adreno640_inspect_firmware() ||
++		    !hakios_image_file("fw/a640", "a640_gmu.bin", &size, &disk) || disk != 1) {
++			printf("adreno: A640 GMU root requires verified md1 firmware\n");
++			return;
++		}
+ 	}
+ 	if (hfi_plan) {
+ 		adreno640_report_perf();
+@@ -617,8 +628,8 @@
+ 		uint32_t value = rd(base + (branches[i].offset - page));
+ 		printf("adreno: GCC %s CBCR %#x\n", branches[i].name, value);
+ 	}
+-	if (cx_trial) {
+-		adreno640_cx_trial(base + (GCC_GPU_CFG_AHB_CBCR - page));
++	if (cx_trial || gmu_clocks) {
++		adreno640_cx_trial(base + (GCC_GPU_CFG_AHB_CBCR - page), gmu_clocks != 0);
+ 	} else if (requested >= 2 && adreno640_probe_rpmh(NULL, NULL) && requested == 3) {
+ 		adreno640_test_axi_clock(base + (GCC_DDRSS_GPU_AXI_CBCR - page));
+ 	}
+diff --git a/drivers/board/adreno640_cx_trial.h b/drivers/board/adreno640_cx_trial.h
+--- a/drivers/board/adreno640_cx_trial.h
++++ b/drivers/board/adreno640_cx_trial.h
+@@ -60,8 +60,10 @@
+ 	return false;
+ }
+ 
++#include "adreno640_gmu_clock.h"
++
+ static void
+-adreno640_cx_trial(vm_offset_t cfg)
++adreno640_cx_trial(vm_offset_t cfg, bool test_gmu_root)
+ {
+ 	struct a640_cx_sample s = { 0 };
+ 	const vm_offset_t page = A640_CX_GDSCR_PHYS & ~(vm_offset_t)PAGE_MASK;
+@@ -95,6 +97,9 @@
+ 	bool ack = a640_cx_wait(cfg, gdscr, true, &s);
+ 	printf("adreno: A640 CX trial: on=%u GDSCR=%#x HW_CTRL=%#x\n", (unsigned)ack, s.gdscr, s.hw);
+ 
++	if (ack && test_gmu_root)
++		a640_gmu_clock_trial(cfg, gdscr);
++
+ 	/* Even a timed-out ON transition may have latched our request. Always
+ 	 * inspect its current value and preserve every other bit on release. */
+ 	if (!a640_cx_read(cfg, gdscr, &s) || s.gdscr == ~0u || s.hw == ~0u ||
+diff --git a/drivers/board/adreno640_gmu_clock.h b/drivers/board/adreno640_gmu_clock.h
+new file mode 100644
+--- /dev/null
++++ b/drivers/board/adreno640_gmu_clock.h
+@@ -0,0 +1,101 @@
++/* SPDX-License-Identifier: APSL-2.0
++ * SM8150 GPUCC clk_rcg2 CMD_ROOT_EN, with both GMU child branches halted.
++ * No RCG update, parent change, child enable or GMU reset access.
++ */
++#ifndef HAKIOS_ADRENO640_GMU_CLOCK_H
++#define HAKIOS_ADRENO640_GMU_CLOCK_H
++#include "adreno640_gmu_sample.h"
++
++#define A640_ROOT_FORCE 2u
++#define A640_ROOT_OFF (1u << 31)
++#define A640_ROOT_CMD_OFF 0x1120u
++
++struct a640_clock_access { vm_offset_t cfg, gdscr; };
++
++static bool
++a640_clock_held(void *context)
++{
++	struct a640_clock_access *a = context;
++	struct a640_cx_sample s;
++	return a640_cx_read(a->cfg, a->gdscr, &s) && s.gdscr != ~0u && s.hw != ~0u &&
++	    !(s.gdscr & (A640_CX_SW_COLLAPSE | A640_CX_HW_CONTROL)) &&
++	    (s.gdscr & s.hw & A640_CX_PWR_ON);
++}
++
++static uint32_t
++a640_clock_read_word(void *context, unsigned offset)
++{
++	struct a640_clock_access *a = context;
++	return rd(a->gdscr + (vm_offset_t)offset - 0x106cu);
++}
++
++static bool
++a640_clock_wait_root(struct a640_clock_access *a, bool on, uint32_t *last)
++{
++	for (unsigned i = 0; i < 500; i++) {
++		if (!a640_clock_held(a))
++			return false;
++		*last = a640_clock_read_word(a, A640_ROOT_CMD_OFF);
++		if (*last == ~0u || (*last & 1u))
++			return false;
++		if ((*last & (A640_ROOT_FORCE | A640_ROOT_OFF)) ==
++		    (on ? A640_ROOT_FORCE : A640_ROOT_OFF))
++			return true;
++		spin_us(1);
++	}
++	return false;
++}
++
++static void
++a640_gmu_clock_trial(vm_offset_t cfg, vm_offset_t gdscr)
++{
++	struct a640_clock_access a = { cfg, gdscr };
++	struct a640_clock_state before, after;
++	enum a640_clock_sample_result sample =
++	    a640_gmu_clock_sample(&a, a640_clock_held, a640_clock_read_word, &before);
++	if (sample != A640_CLOCK_STABLE) {
++		printf("adreno: A640 GMU root skipped: unstable GPUCC sample %u\n", (unsigned)sample);
++		return;
++	}
++	printf("adreno: A640 GMU root initial CMD=%#x CFG=%#x CX_GMU=%#x GX_GMU=%#x CXO=%#x\n",
++	    before.word[A640_GMU_ROOT_CMD], before.word[A640_GMU_ROOT_CFG],
++	    before.word[A640_GMU_CX_BRANCH], before.word[A640_GMU_GX_BRANCH], before.word[A640_GMU_XO_BRANCH]);
++	if (before.word[A640_GMU_ROOT_CMD] != A640_ROOT_OFF || before.word[A640_GMU_ROOT_CFG] != 0 ||
++	    a640_gmu_branch_state(before.word[A640_GMU_CX_BRANCH]) != A640_BRANCH_HALTED ||
++	    a640_gmu_branch_state(before.word[A640_GMU_GX_BRANCH]) != A640_BRANCH_HALTED) {
++		printf("adreno: A640 GMU root skipped: need idle XO root and two halted GMU branches\n");
++		return;
++	}
++
++	const vm_offset_t cmd = gdscr + A640_ROOT_CMD_OFF - 0x106cu;
++	uint32_t last = before.word[A640_GMU_ROOT_CMD];
++	printf("adreno: A640 GMU root requesting isolated XO clock\n");
++	if (a640_gmu_clock_sample(&a, a640_clock_held, a640_clock_read_word, &after) != A640_CLOCK_STABLE ||
++	    memcmp(&before, &after, sizeof(before))) {
++		printf("adreno: A640 GMU root skipped: precondition changed\n");
++		return;
++	}
++	wr(cmd, before.word[A640_GMU_ROOT_CMD] | A640_ROOT_FORCE);
++	bool ack = a640_clock_wait_root(&a, true, &last);
++	/* Re-read the current word. Avoid replaying a pending UPDATE (command
++	 * bit 0) or writing an inaccessible register during cleanup. */
++	bool released = false;
++	for (unsigned i = 0; i < 500; i++) {
++		if (a640_clock_held(&a)) {
++			uint32_t value = rd(cmd);
++			if (value != ~0u && !(value & 1u)) {
++				if (value & A640_ROOT_FORCE)
++					wr(cmd, value & ~A640_ROOT_FORCE);
++				released = a640_clock_wait_root(&a, false, &value);
++				break;
++			}
++		}
++		spin_us(1);
++	}
++	bool restored = released &&
++	    a640_gmu_clock_sample(&a, a640_clock_held, a640_clock_read_word, &after) == A640_CLOCK_STABLE &&
++	    !memcmp(&before, &after, sizeof(before));
++	printf("adreno: A640 GMU root on=%u restored=%u CMD_at_poll=%#x\n",
++	    (unsigned)ack, (unsigned)restored, last);
++}
++#endif
+diff --git a/drivers/board/adreno640_gmu_sample.h b/drivers/board/adreno640_gmu_sample.h
+new file mode 100644
+--- /dev/null
++++ b/drivers/board/adreno640_gmu_sample.h
+@@ -0,0 +1,68 @@
++/* SPDX-License-Identifier: APSL-2.0
++ * SM8150 GPUCC after CX acknowledgement. Only the caller can establish the
++ * lifetime of its own CX request and of the mapped GPUCC register page.
++ */
++#ifndef CEPHEUS_A640_GMU_CLOCK_STATE_H
++#define CEPHEUS_A640_GMU_CLOCK_STATE_H
++
++enum a640_clock_word {
++	A640_GMU_CX_BRANCH, A640_GMU_GX_BRANCH, A640_GMU_XO_BRANCH,
++	A640_GMU_ROOT_CMD, A640_GMU_ROOT_CFG, A640_GMU_CLOCK_WORDS
++};
++
++struct a640_clock_state {
++	uint32_t word[A640_GMU_CLOCK_WORDS];
++};
++
++enum a640_clock_sample_result {
++	A640_CLOCK_STABLE, A640_CLOCK_ACCESS_LOST, A640_CLOCK_CHANGING
++};
++
++/* Offsets relative to GPUCC at 0x02c90000. The caller rechecks its held
++ * CX and the accessibility of CFG_AHB before each read and after sampling.
++ * No rate/oscillator measurement or clock ownership follows from a sample. */
++static inline enum a640_clock_sample_result
++a640_gmu_clock_sample(void *context, bool (*held)(void *),
++    uint32_t (*read_gpucc)(void *, unsigned), struct a640_clock_state *out)
++{
++	static const unsigned offset[A640_GMU_CLOCK_WORDS] = {
++		0x1098, 0x1064, 0x109c, 0x1120, 0x1124
++	};
++	struct a640_clock_state first;
++	for (unsigned pass = 0; pass < 2; pass++) {
++		for (unsigned i = 0; i < A640_GMU_CLOCK_WORDS; i++) {
++			if (!held(context))
++				return A640_CLOCK_ACCESS_LOST;
++			uint32_t value = read_gpucc(context, offset[i]);
++			if (value == ~(uint32_t)0)
++				return A640_CLOCK_ACCESS_LOST;
++			if (!pass)
++				first.word[i] = value;
++			else if (first.word[i] != value)
++				return A640_CLOCK_CHANGING;
++		}
++	}
++	if (!held(context))
++		return A640_CLOCK_ACCESS_LOST;
++	if (first.word[A640_GMU_ROOT_CMD] & 1u)
++		return A640_CLOCK_CHANGING;
++	*out = first;
++	return A640_CLOCK_STABLE;
++}
++
++/* Enable request and BRANCH_HALT hardware status are independent fields. */
++enum a640_branch_state {
++	A640_BRANCH_HALTED, A640_BRANCH_RUNNING, A640_BRANCH_ENABLED_HALTED,
++	A640_BRANCH_RUNNING_UNREQUESTED
++};
++
++static inline enum a640_branch_state
++a640_gmu_branch_state(uint32_t cbcr)
++{
++	bool enabled = (cbcr & 1u) != 0;
++	bool running = !(cbcr >> 31) || ((cbcr >> 28) & 7u) == 2u;
++	if (running)
++		return enabled ? A640_BRANCH_RUNNING : A640_BRANCH_RUNNING_UNREQUESTED;
++	return enabled ? A640_BRANCH_ENABLED_HALTED : A640_BRANCH_HALTED;
++}
++#endif

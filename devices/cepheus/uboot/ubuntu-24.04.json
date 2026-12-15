@@ -1,0 +1,18 @@
+{
+  "baseline": {
+    "u-boot.bin": {
+      "bytes": 1492344,
+      "sha256": "c063234b3fed448292f7078860b34a96b8e21981d1c9a0230e4bbae07fff976f"
+    },
+    "u-boot.dtb": {
+      "bytes": 99744,
+      "sha256": "61271bcdd271dae178bb24f81ebd2339a0bba6ef7c1a9bd9c7d29541e35f6841"
+    },
+    ".config": {
+      "bytes": 50560,
+      "sha256": "4b16a702dca5bff9df58d964cb87f04321e5471682b0df13fca9f4d3185cbc3d"
+    }
+  },
+  "read-only": "7a3dc1f910f8d46bad870a5100eb682597e629aa1a51945549f72906d68baa0c",
+  "var_store": "7683bf6214c381702194e828c5dd1ba051d9959a5add0ff4c85682a25f765507"
+}

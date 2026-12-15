@@ -1,0 +1,41 @@
+--- a/src/commands.c
++++ b/src/commands.c
+@@ -1,4 +1,27 @@
+ /* Part of the loader (included by loader.c, not compiled alone): the commands taken over USB. */
++/* EFINpa.h identifies the protocol and declares Revision as its first UINT64.
++ * Do not call NPA methods here. The tested resource query lost the RX2 link. */
++static void
++npa_protocol_revision(void)
++{
++	static const efi_guid guid = { 0x79d6c870, 0x725e, 0x489e,
++	    { 0xa0, 0xa1, 0x27, 0xe7, 0xa5, 0xd0, 0xcb, 0x35 } };
++	void *interface = NULL;
++	char reply[61];
++	if (running_live != NULL || !str_eq(last_result, "idle") || !PLAT || !str_eq(PLAT->name, "cepheus")) {
++		fb_reply("FAIL", "requires idle cepheus loader");
++		return;
++	}
++	efi_status status = BS->locate_protocol(&guid, NULL, &interface);
++	if (status || !interface) {
++		format_into(reply, sizeof(reply), "NPA locate=%x", status);
++		fb_reply("FAIL", reply);
++		return;
++	}
++	format_into(reply, sizeof(reply), "revision=%x", *(const uint64_t *)interface);
++	fb_reply("OKAY", reply);
++}
++
+ static void
+ fb_command(char *cmd)
+ {
+@@ -19,7 +42,9 @@
+ 			fb_reply("OKAY", "");
+ 		} else if (starts_with(cmd, "getvar:")) {
+ 			const char *var = cmd + 7;
+-			if (str_eq(var, "product")) {
++			if (str_eq(var, "npa-protocol")) {
++				npa_protocol_revision();
++			} else if (str_eq(var, "product")) {
+ 				fb_reply("OKAY", "xnuloader");
+ 			} else if (str_eq(var, "board")) {
+ 				/* the board it took itself for (its framebuffer; /chosen/darwin-board), for the host to compare */

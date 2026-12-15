@@ -1,0 +1,406 @@
+diff --git a/drivers/board/adreno.c b/drivers/board/adreno.c
+--- a/drivers/board/adreno.c
++++ b/drivers/board/adreno.c
+@@ -534,19 +534,20 @@
+ 	};
+ 	const struct hakios_board *board = hakios_board();
+ 	uint32_t inventory = 0, socinfo = 0, firmware = 0, pas_caps = 0, requested = 0, start = 0;
+-	uint32_t rsc_state = 0, hfi_plan = 0, cx_trial = 0, gmu_clocks = 0;
++	uint32_t rsc_state = 0, hfi_plan = 0, cx_trial = 0, gmu_clocks = 0, gmu_parent = 0;
+ 
+ 	PE_parse_boot_argn("adreno_profile", &inventory, sizeof(inventory));
+ 	PE_parse_boot_argn("adreno_socinfo", &socinfo, sizeof(socinfo));
+ 	PE_parse_boot_argn("adreno_firmware", &firmware, sizeof(firmware));
+ 	PE_parse_boot_argn("adreno_pas_caps", &pas_caps, sizeof(pas_caps));
++	PE_parse_boot_argn("adreno_gmu_parent", &gmu_parent, sizeof(gmu_parent));
+ 	PE_parse_boot_argn("adreno_gmu_clocks", &gmu_clocks, sizeof(gmu_clocks));
+ 	PE_parse_boot_argn("adreno_cx_trial", &cx_trial, sizeof(cx_trial));
+ 	PE_parse_boot_argn("adreno_hfi_plan", &hfi_plan, sizeof(hfi_plan));
+ 	PE_parse_boot_argn("adreno_rsc_state", &rsc_state, sizeof(rsc_state));
+ 	PE_parse_boot_argn("adreno", &requested, sizeof(requested));
+ 	PE_parse_boot_argn("gpu", &start, sizeof(start));
+-	if (!inventory && !socinfo && !firmware && !pas_caps && !rsc_state && !hfi_plan && !cx_trial && !gmu_clocks && !requested && !start) {
++	if (!inventory && !socinfo && !firmware && !pas_caps && !rsc_state && !hfi_plan && !cx_trial && !gmu_clocks && !gmu_parent && !requested && !start) {
+ 		return;
+ 	}
+ 	if (strcmp(board->name, "cepheus") || strcmp(board->soc, "sm8150") ||
+@@ -557,10 +558,11 @@
+ 	printf("adreno: cepheus reference profile: A640 Gen2, chip %#x, GMEM %u bytes, SQE %s, GMU %s, ZAP %s\n",
+ 	    adreno640_cepheus.chip_id, adreno640_cepheus.gmem_bytes, adreno640_cepheus.sqe,
+ 	    adreno640_cepheus.gmu, adreno640_cepheus.zap);
+-	if (cx_trial || gmu_clocks) {
++	if (cx_trial || gmu_clocks || gmu_parent) {
+ 		uint32_t metal = 0;
+ 		PE_parse_boot_argn("metal", &metal, sizeof(metal));
+-		if (cx_trial > 1 || gmu_clocks > 1 || (cx_trial && gmu_clocks) || start || metal ||
++		if (cx_trial > 1 || gmu_clocks > 1 || gmu_parent > 1 ||
++		    cx_trial + gmu_clocks + gmu_parent != 1 || start || metal ||
+ 		    requested || socinfo || inventory || firmware || pas_caps || rsc_state || hfi_plan) {
+ 			printf("adreno: A640 CX trial requires an isolated diagnostic boot\n");
+ 			return;
+@@ -578,7 +580,7 @@
+ 		adreno640_probe_pas_caps();
+ 		return;
+ 	}
+-	if (inventory || (!socinfo && !rsc_state && !hfi_plan && !cx_trial && !gmu_clocks && requested == 0)) {
++	if (inventory || (!socinfo && !rsc_state && !hfi_plan && !cx_trial && !gmu_clocks && !gmu_parent && requested == 0)) {
+ 		return;
+ 	}
+ 	if (board->clocks.gcc != 0x00100000) {
+@@ -588,6 +590,8 @@
+ 	if (!adreno640_socinfo() || socinfo) {
+ 		return;
+ 	}
++	if (gmu_parent)
++		adreno640_rpm_version();
+ 	if (gmu_clocks) {
+ 		uint64_t size = 0;
+ 		int disk = -1;
+@@ -628,8 +632,9 @@
+ 		uint32_t value = rd(base + (branches[i].offset - page));
+ 		printf("adreno: GCC %s CBCR %#x\n", branches[i].name, value);
+ 	}
+-	if (cx_trial || gmu_clocks) {
+-		adreno640_cx_trial(base + (GCC_GPU_CFG_AHB_CBCR - page), gmu_clocks != 0);
++	if (cx_trial || gmu_clocks || gmu_parent) {
++		enum a640_cx_test test = gmu_parent ? A640_CX_PARENT : (gmu_clocks ? A640_CX_ROOT : A640_CX_ONLY);
++		adreno640_cx_trial(base + (GCC_GPU_CFG_AHB_CBCR - page), test);
+ 	} else if (requested >= 2 && adreno640_probe_rpmh(NULL, NULL) && requested == 3) {
+ 		adreno640_test_axi_clock(base + (GCC_DDRSS_GPU_AXI_CBCR - page));
+ 	}
+diff --git a/drivers/board/adreno640_cx_trial.h b/drivers/board/adreno640_cx_trial.h
+--- a/drivers/board/adreno640_cx_trial.h
++++ b/drivers/board/adreno640_cx_trial.h
+@@ -61,11 +61,16 @@
+ }
+ 
+ #include "adreno640_gmu_clock.h"
++#include "adreno640_gmu_parent.h"
++
++enum a640_cx_test { A640_CX_ONLY, A640_CX_ROOT, A640_CX_PARENT };
+ 
+ static void
+-adreno640_cx_trial(vm_offset_t cfg, bool test_gmu_root)
++adreno640_cx_trial(vm_offset_t cfg, enum a640_cx_test test)
+ {
+ 	struct a640_cx_sample s = { 0 };
++	struct a640_parent_watch parent = { 0 };
++	bool restored = false;
+ 	const vm_offset_t page = A640_CX_GDSCR_PHYS & ~(vm_offset_t)PAGE_MASK;
+ 	const vm_size_t size = round_page(A640_CX_HW_PHYS + sizeof(uint32_t) - page);
+ 
+@@ -88,6 +93,8 @@
+ 		printf("adreno: A640 CX trial: initial state differs from donor; no request\n");
+ 		goto done;
+ 	}
++	if (test == A640_CX_PARENT && !a640_parent_begin(&parent))
++		goto done;
+ 	printf("adreno: A640 CX trial: requesting CX on\n");
+ 	if (!a640_cx_read(cfg, gdscr, &s) || !a640_cx_off(s)) {
+ 		printf("adreno: A640 CX trial: state changed before request\n");
+@@ -97,7 +104,9 @@
+ 	bool ack = a640_cx_wait(cfg, gdscr, true, &s);
+ 	printf("adreno: A640 CX trial: on=%u GDSCR=%#x HW_CTRL=%#x\n", (unsigned)ack, s.gdscr, s.hw);
+ 
+-	if (ack && test_gmu_root)
++	if (ack && test == A640_CX_PARENT)
++		a640_parent_held(&parent, cfg, gdscr);
++	if (ack && test == A640_CX_ROOT)
+ 		a640_gmu_clock_trial(cfg, gdscr);
+ 
+ 	/* Even a timed-out ON transition may have latched our request. Always
+@@ -111,10 +120,12 @@
+ 		printf("adreno: A640 CX trial: restoring SW_COLLAPSE\n");
+ 		wr(gdscr, s.gdscr | A640_CX_SW_COLLAPSE);
+ 	}
+-	bool restored = a640_cx_wait(cfg, gdscr, false, &s);
++	restored = a640_cx_wait(cfg, gdscr, false, &s);
+ 	printf("adreno: A640 CX trial: on=%u restored=%u GDSCR=%#x HW_CTRL=%#x\n",
+ 	    (unsigned)ack, (unsigned)restored, s.gdscr, s.hw);
+ done:
++	if (test == A640_CX_PARENT)
++		a640_parent_end(&parent, restored);
+ 	ml_io_unmap(mapped, size);
+ }
+ 
+diff --git a/drivers/board/adreno640_gmu_parent.h b/drivers/board/adreno640_gmu_parent.h
+new file mode 100644
+--- /dev/null
++++ b/drivers/board/adreno640_gmu_parent.h
+@@ -0,0 +1,106 @@
++/* SPDX-License-Identifier: APSL-2.0
++ * SM8150 external GCC TRION GPLL0 and GPU divider gate. CPU reads only.
++ * Included by the bounded CX probe after adreno640_gmu_clock.h.
++ */
++#ifndef HAKIOS_ADRENO640_GMU_PARENT_H
++#define HAKIOS_ADRENO640_GMU_PARENT_H
++
++#define A640_GCC_PLL_PHYS  0x00100000ul
++#define A640_GCC_VOTE_PHYS 0x00152000ul
++
++struct a640_parent_state {
++	uint32_t mode, user_ctl, opmode, pll_vote, branch_vote;
++};
++
++struct a640_parent_watch {
++	vm_offset_t pll_map, vote_map;
++	struct a640_parent_state before;
++	bool baseline;
++};
++
++/* Use two disjoint device pages. The HLOS votes at GCC+0x52000/4 share a
++ * physical page, which need not start at +0x52000 for every XNU page size. */
++static bool
++a640_parent_read(struct a640_parent_watch *p, const char *phase, struct a640_parent_state *out)
++{
++	vm_offset_t pll = p->pll_map + (A640_GCC_PLL_PHYS & PAGE_MASK);
++	vm_offset_t vote = p->vote_map + (A640_GCC_VOTE_PHYS & PAGE_MASK);
++	struct a640_parent_state first;
++	for (unsigned pass = 0; pass < 2; pass++) {
++		struct a640_parent_state s;
++		s.mode = rd(pll);
++		s.user_ctl = rd(pll + 0x0c);
++		s.opmode = rd(pll + 0x38);
++		s.pll_vote = rd(vote);
++		s.branch_vote = rd(vote + 4);
++		if (s.mode == ~0u || s.user_ctl == ~0u || s.opmode == ~0u ||
++		    s.pll_vote == ~0u || s.branch_vote == ~0u || (pass && memcmp(&first, &s, sizeof(s)))) {
++			printf("adreno: A640 GMU parent %s: unavailable or changing GCC snapshot\n", phase);
++			return false;
++		}
++		first = s;
++	}
++	*out = first;
++	printf("adreno: A640 GMU parent %s: MODE=%#x USER_CTL=%#x OPMODE=%#x PLL_VOTE=%#x BRANCH_VOTE=%#x\n",
++	    phase, first.mode, first.user_ctl, first.opmode, first.pll_vote, first.branch_vote);
++	printf("adreno: A640 GMU parent %s: LOCK=%u RUN_OUT=%u EVEN_DIV_CODE=%#x AP_PLL0=%u GPU_DIV_GATE=%u\n",
++	    phase, first.mode >> 31, (unsigned)((first.mode & first.opmode & 1u) != 0),
++	    (first.user_ctl >> 8) & 15u, first.pll_vote & 1u, (first.branch_vote >> 16) & 1u);
++	return true;
++}
++
++static bool
++a640_parent_begin(struct a640_parent_watch *p)
++{
++	p->pll_map = ml_io_map_unmappable(A640_GCC_PLL_PHYS & ~(vm_offset_t)PAGE_MASK, round_page(1), VM_WIMG_IO);
++	if (p->pll_map)
++		p->vote_map = ml_io_map_unmappable(A640_GCC_VOTE_PHYS & ~(vm_offset_t)PAGE_MASK, round_page(1), VM_WIMG_IO);
++	if (!p->pll_map || !p->vote_map) {
++		printf("adreno: A640 GMU parent: GCC mapping failed\n");
++		return false;
++	}
++	p->baseline = a640_parent_read(p, "before-CX", &p->before);
++	return p->baseline;
++}
++
++static void
++a640_parent_held(struct a640_parent_watch *p, vm_offset_t cfg, vm_offset_t gdscr)
++{
++	struct a640_clock_access a = { cfg, gdscr };
++	struct a640_clock_state first, last;
++	struct a640_parent_state during;
++	if (a640_gmu_clock_sample(&a, a640_clock_held, a640_clock_read_word, &first) != A640_CLOCK_STABLE) {
++		printf("adreno: A640 GMU parent: GPUCC unavailable or changing\n");
++		return;
++	}
++	printf("adreno: A640 GMU parent GPUCC: CMD=%#x CFG=%#x CX_GMU=%#x GX_GMU=%#x CXO=%#x\n",
++	    first.word[A640_GMU_ROOT_CMD], first.word[A640_GMU_ROOT_CFG], first.word[A640_GMU_CX_BRANCH],
++	    first.word[A640_GMU_GX_BRANCH], first.word[A640_GMU_XO_BRANCH]);
++	if (first.word[A640_GMU_ROOT_CMD] != A640_ROOT_OFF || first.word[A640_GMU_ROOT_CFG] ||
++	    a640_gmu_branch_state(first.word[A640_GMU_CX_BRANCH]) != A640_BRANCH_HALTED ||
++	    a640_gmu_branch_state(first.word[A640_GMU_GX_BRANCH]) != A640_BRANCH_HALTED) {
++		printf("adreno: A640 GMU parent: need stopped XO root and two halted branches\n");
++		return;
++	}
++	if (!a640_parent_read(p, "held-CX", &during))
++		return;
++	bool stable = a640_gmu_clock_sample(&a, a640_clock_held, a640_clock_read_word, &last) == A640_CLOCK_STABLE &&
++	    !memcmp(&first, &last, sizeof(first));
++	printf("adreno: A640 GMU parent: held_GPUCC_stable=%u held_GCC_same=%u\n",
++	    (unsigned)stable, (unsigned)!memcmp(&during, &p->before, sizeof(during)));
++}
++
++static void
++a640_parent_end(struct a640_parent_watch *p, bool released)
++{
++	struct a640_parent_state last;
++	if (p->baseline && a640_parent_read(p, released ? "after-release" : "exit", &last))
++		printf("adreno: A640 GMU parent: CX_released=%u final_GCC_same=%u\n",
++		    (unsigned)released, (unsigned)!memcmp(&last, &p->before, sizeof(last)));
++	if (p->vote_map)
++		ml_io_unmap(p->vote_map, round_page(1));
++	if (p->pll_map)
++		ml_io_unmap(p->pll_map, round_page(1));
++}
++
++#endif
+diff --git a/drivers/board/adreno640_socinfo.h b/drivers/board/adreno640_socinfo.h
+--- a/drivers/board/adreno640_socinfo.h
++++ b/drivers/board/adreno640_socinfo.h
+@@ -33,4 +33,33 @@
+ 	}
+ 	return true;
+ }
++/* Published firmware identity only. Linux qcom/socinfo.c defines global
++ * item 469 as 32 records of 128 bytes, with RPM in slot 3. */
++static void
++adreno640_rpm_version(void)
++{
++	const vm_size_t length = 0x200000;
++	const vm_offset_t base = ml_io_map_unmappable(0x86000000, length, VM_WIMG_IO);
++	if (!base) {
++		printf("adreno: SMEM RPM image version unavailable (mapping)\n");
++		return;
++	}
++	const struct hakios_smem area = { (const volatile uint8_t *)base, length };
++	uint32_t size = 0;
++	uint32_t offset = hakios_smem_item(&area, SMEM_GLOBAL, SMEM_GLOBAL, 469, &size);
++	char name[76] = { 0 };
++	bool found = offset && size == 4096 &&
++	    hakios_smem_peek(&area, (uint64_t)offset + 3 * 128, name, sizeof(name) - 1);
++	ml_io_unmap(base, length);
++	for (unsigned i = 0; i < sizeof(name) - 1 && name[i]; i++) {
++		if (name[i] < ' ' || name[i] > '~') {
++			found = false;
++			break;
++		}
++	}
++	if (found && name[0])
++		printf("adreno: SMEM RPM image name: %s\n", name);
++	else
++		printf("adreno: SMEM RPM image version unavailable (item size %u)\n", size);
++}
+ #endif
+diff --git a/workbench/adreno_driver_test.c b/workbench/adreno_driver_test.c
+--- a/workbench/adreno_driver_test.c
++++ b/workbench/adreno_driver_test.c
+@@ -92,6 +92,14 @@
+ static bool cx_trial_testing, cx_trial_no_ack, cx_trial_no_release;
+ #define TEST_CX_GDSCR 0x02c9106cul
+ #define TEST_CX_HW    0x02c91540ul
++static bool parent_testing, parent_change, parent_read_failure;
++static unsigned parent_gate_reads;
++static bool
++parent_read_allowed(vm_offset_t a)
++{
++	return a == GCC || a == GCC + 0x0c || a == GCC + 0x38 || a == GCC + 0x52000 || a == GCC + 0x52004 ||
++	    a == 0x02c91120 || a == 0x02c91124 || a == 0x02c91098 || a == 0x02c91064 || a == 0x02c9109c;
++}
+ static bool rsc_locked;
+ static unsigned rsc_locks;
+ 
+@@ -103,7 +111,15 @@
+ {
+ 	if (cx_trial_testing) {
+ 		assert(address == GCC + 0x71004 || address == GCC + 0x7100c || address == GCC + 0x71018 ||
+-		    address == GCC + 0x71154 || address == TEST_CX_GDSCR || address == TEST_CX_HW);
++		    address == GCC + 0x71154 || address == TEST_CX_GDSCR || address == TEST_CX_HW ||
++		    (parent_testing && parent_read_allowed(address)));
++		if (parent_testing && address == GCC + 0x52004) {
++			parent_gate_reads++;
++			if (parent_read_failure)
++				return ~0u;
++			if (parent_change && parent_gate_reads == 5)
++				*reg(address) ^= 1u << 16;
++		}
+ 	}
+ 	if (address >= 0x18220000 && address < 0x18224000) {
+ 		assert(rsc_locked);
+@@ -177,7 +193,7 @@
+ static vm_offset_t mapped_base;
+ static void *arc_image;
+ static vm_size_t mapped_size;
+-static struct { vm_offset_t base; vm_size_t size; } mappings[3];
++static struct { vm_offset_t base; vm_size_t size; } mappings[4];
+ static unsigned map_depth;
+ 
+ vm_offset_t
+@@ -307,6 +323,8 @@
+ static bool socinfo_matches = true;
+ static unsigned socinfo_reads;
+ static bool adreno640_socinfo(void) { socinfo_reads++; return socinfo_matches; }
++static unsigned rpm_version_reads;
++static void adreno640_rpm_version(void) { rpm_version_reads++; }
+ #define HAKIOS_ADRENO640_FIRMWARE_H
+ static unsigned firmware_checks, pas_checks;
+ static bool adreno640_inspect_firmware(void) { firmware_checks++; return true; }
+@@ -459,6 +477,68 @@
+ 	*reg(TEST_CX_GDSCR) |= 2;
+ 	a640_init("adreno_cx_trial=1");
+ 	CHECK(!write_count && io_unmaps == io_maps && logged("initial state differs"), "no writes with foreign or inconsistent state");
++}
++
++static void
++a640_test_parent_setup(void)
++{
++	a640_trial_initial();
++	parent_testing = true;
++	*reg(GCC) = 0xc0000001;
++	*reg(GCC + 0x0c) = 0x107;
++	*reg(GCC + 0x38) = 1;
++	*reg(GCC + 0x52000) = 1;
++	*reg(GCC + 0x52004) = 0x1605d7f;
++	*reg(0x02c91120) = 1u << 31;
++	*reg(0x02c91098) = 0x80004220;
++	*reg(0x02c91064) = 1u << 31;
++	*reg(0x02c9109c) = 1;
++}
++
++static void
++a640_gmu_parent(void)
++{
++	a640_test_parent_setup();
++	*reg(GCC + 0x52004) |= 1u << 16;
++	a640_init("adreno_gmu_parent=1 gpu=0 metal=0");
++	CHECK(rpm_version_reads == 1 && !firmware_checks && parent_gate_reads == 6,
++	    "version after identity, three pairs of GCC samples");
++	CHECK(writes_to(TEST_CX_GDSCR, TEST_CX_GDSCR + 4) == 2 && write_count == 2 && io_maps == io_unmaps,
++	    "only the outer CX request/release, all mappings released");
++	CHECK(logged("held_GPUCC_stable=1 held_GCC_same=1") && logged("CX_released=1 final_GCC_same=1") &&
++	    logged("EVEN_DIV_CODE=0x1 AP_PLL0=1 GPU_DIV_GATE=1"), "inherited divided gate reported");
++}
++
++static void
++a640_gmu_parent_changed(void)
++{
++	a640_test_parent_setup();
++	parent_change = true;
++	a640_init("adreno_gmu_parent=1");
++	CHECK(logged("held_GPUCC_stable=1 held_GCC_same=1") && logged("CX_released=1 final_GCC_same=0") &&
++	    write_count == 2 && (*reg(GCC + 0x52004) & (1u << 16)), "external change preserved after release");
++}
++
++static void
++a640_gmu_parent_refused(void)
++{
++	a640_test_parent_setup();
++	a640_init("adreno_gmu_parent=1 adreno_gmu_clocks=1");
++	a640_init("adreno_gmu_parent=1 gpu=1");
++	a640_init("adreno_gmu_parent=3");
++	CHECK(!read_count && !socinfo_reads && !rpm_version_reads, "exclusive mode before identity or MMIO");
++	socinfo_matches = false;
++	a640_init("adreno_gmu_parent=1");
++	CHECK(!read_count && !rpm_version_reads && !io_maps, "no access after failed SoC match");
++	socinfo_matches = true;
++	parent_read_failure = true;
++	a640_init("adreno_gmu_parent=1");
++	CHECK(!write_count && io_unmaps == io_maps && logged("before-CX: unavailable"), "absent baseline stops CX");
++	parent_read_failure = false;
++	*reg(0x02c91098) = 1;
++	a640_init("adreno_gmu_parent=1");
++	CHECK(write_count == 2 && io_unmaps == io_maps && logged("need stopped XO root") &&
++	    !logged("held_GPUCC_stable=1"), "unexpected branch skips held snapshot and releases CX");
+ }
+ 
+ static void
+@@ -975,7 +1055,9 @@
+ 		{ "a640_parent", a640_parent }, { "a640_qmp", a640_qmp },
+ 		{ "a640_rsc", a640_rsc }, { "a640_hfi_plan", a640_hfi_plan },
+ 		{ "a640_cx_trial_success", a640_cx_trial_success }, { "a640_cx_trial_refused", a640_cx_trial_refused },
+-		{ "a640_cx_trial_timeout", a640_cx_trial_timeout },
++		{ "a640_cx_trial_timeout", a640_cx_trial_timeout }, { "a640_gmu_parent", a640_gmu_parent },
++		{ "a640_gmu_parent_changed", a640_gmu_parent_changed },
++		{ "a640_gmu_parent_refused", a640_gmu_parent_refused },
+ 		{ "faults_after_reset", faults_after_reset },
+ 		{ "quiesce_second_stream", quiesce_second_stream }, { "map_fails_between_levels", map_fails_between_levels },
+ 		{ "unmap_makes_no_tables", unmap_makes_no_tables }, { "stale_stop_measures_ahb", stale_stop_measures_ahb },

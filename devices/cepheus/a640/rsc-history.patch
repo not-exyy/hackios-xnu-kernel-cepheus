@@ -1,0 +1,214 @@
+--- a/drivers/board/adreno.c
++++ b/drivers/board/adreno.c
+@@ -645,6 +645,10 @@
+ 			adreno640_report_perf();
+ 		return;
+ 	}
++	if (rsc_state == 2) {
++		adreno640_rsc_history();
++		return;
++	}
+ 	if (rsc_state) {
+ 		uint32_t addresses[A640_ARC_COUNT] = { 0 };
+ 		if (adreno640_probe_rpmh(addresses, NULL, false)) {
+--- a/drivers/board/adreno640_rsc.h
++++ b/drivers/board/adreno640_rsc.h
+@@ -73,4 +73,87 @@
+ 	}
+ 	printf("adreno: only enabled public command slots sampled; applied AP rail votes remain unknown\n");
+ }
++
++struct a640_tcs_history {
++	uint32_t enabled, addr[RPMH_MOST_COMMANDS], msgid[RPMH_MOST_COMMANDS], data[RPMH_MOST_COMMANDS];
++};
++
++/* cepheus has precisely two ACTIVE sets. Only an idle observation of both
++ * admits reading their contents. The local RPMh lock excludes XNU senders.
++ * Unrelated resources' message IDs and data are never read. */
++static bool
++adreno640_history_idle(vm_offset_t tcs)
++{
++	uint32_t s0 = rd(tcs + TCS_STATUS), s1 = rd(tcs + 672 + TCS_STATUS);
++	return s0 == 1 && s1 == 1;
++}
++
++static bool
++adreno640_history_pass(vm_offset_t base, struct a640_tcs_history sets[2], uint32_t cx, uint32_t mx)
++{
++	if (!adreno640_history_idle(base)) return false;
++	for (unsigned n = 0; n < 2; n++) {
++		vm_offset_t tcs = base + n * 672;
++		struct a640_tcs_history *s = &sets[n];
++		s->enabled = rd(tcs + TCS_CMD_ENABLE);
++		if (s->enabled >> RPMH_MOST_COMMANDS) return false;
++		for (unsigned i = 0; i < RPMH_MOST_COMMANDS; i++) {
++			s->addr[i] = rd(tcs + TCS_CMD_ADDR(i));
++			if (s->addr[i] == cx || s->addr[i] == mx) {
++				s->msgid[i] = rd(tcs + TCS_CMD_MSGID(i));
++				s->data[i] = rd(tcs + TCS_CMD_DATA(i));
++			}
++		}
++		if (rd(tcs + TCS_CMD_ENABLE) != s->enabled || !adreno640_history_idle(base)) return false;
++	}
++	return true;
++}
++
++static void
++adreno640_rsc_history(void)
++{
++	uint32_t addr[A640_ARC_COUNT] = { 0 };
++	struct a640_arc_rail rail[A640_ARC_COUNT];
++	if (!adreno640_probe_rpmh(addr, rail, false) || !addr[A640_ARC_CX] || !addr[A640_ARC_MX] ||
++	    addr[A640_ARC_CX] == addr[A640_ARC_MX]) return;
++	const vm_size_t length = round_page(0xd00u + 672 + TCS_CMD_DATA(RPMH_MOST_COMMANDS - 1) + 4);
++	vm_offset_t base = ml_io_map_unmappable(0x18220000, length, VM_WIMG_IO);
++	if (!base) {
++		printf("adreno: RSC history unavailable: mapping\n");
++		return;
++	}
++	struct a640_tcs_history first[2] = { 0 }, second[2] = { 0 };
++	hakios_rpmh_lock();
++	uint32_t cfg = rd(base + 0x0c);
++	bool geometry = ((cfg >> 12) & 0x3f) == 8 && (cfg >> 27) == RPMH_MOST_COMMANDS;
++	bool stable = geometry && adreno640_history_pass(base + 0xd00, first, addr[A640_ARC_CX], addr[A640_ARC_MX]) &&
++	    adreno640_history_pass(base + 0xd00, second, addr[A640_ARC_CX], addr[A640_ARC_MX]) &&
++	    !memcmp(first, second, sizeof(first)) && rd(base + 0x0c) == cfg;
++	hakios_rpmh_unlock();
++	ml_io_unmap(base, length);
++	if (!stable) {
++		printf("adreno: RSC history unavailable: busy, changed or unsupported geometry (config %#x)\n", cfg);
++		return;
++	}
++	printf("adreno: RSC history DRV2 config=%#x ACTIVE=2 slots=16 idle=1 stable=1\n", cfg);
++	for (unsigned n = 0; n < 2; n++) {
++		const struct a640_tcs_history *s = &first[n];
++		unsigned nonzero = 0, matches = 0, comparable = 0;
++		for (unsigned i = 0; i < RPMH_MOST_COMMANDS; i++) {
++			nonzero += s->addr[i] != 0;
++			if (s->addr[i] != addr[A640_ARC_CX] && s->addr[i] != addr[A640_ARC_MX]) continue;
++			bool is_cx = s->addr[i] == addr[A640_ARC_CX];
++			bool write = (s->msgid[i] & ~MSGID_RESPONSE) == MSGID_WRITE_4_BYTES;
++			bool fits = write && s->data[i] < rail[is_cx ? A640_ARC_CX : A640_ARC_MX].count;
++			matches++;
++			comparable += fits;
++			printf("adreno: RSC history TCS%u slot=%u %s enabled=%u MSGID=%#x DATA=%#x comparable=%u\n",
++			    n, i, is_cx ? "cx.lvl" : "mx.lvl", (s->enabled >> i) & 1,
++			    s->msgid[i], s->data[i], (unsigned)fits);
++		}
++		printf("adreno: RSC history TCS%u CMD_ENABLE=%#x nonzero=%u matches=%u comparable=%u\n",
++		    n, s->enabled, nonzero, matches, comparable);
++	}
++	printf("adreno: RSC history retained slots only; applied AP rail votes unknown\n");
++}
+ #endif
+--- a/workbench/adreno_driver_test.c
++++ b/workbench/adreno_driver_test.c
+@@ -88,7 +88,9 @@
+ static bool frames_run;                 /* the display interface's frame counter moves between any two reads */
+ static unsigned frame_reads;
+ static unsigned read_count;
+-static vm_offset_t first_reads[64];
++static vm_offset_t first_reads[256];
++static vm_offset_t history_changed;
++static unsigned history_reads;
+ static bool cx_trial_testing, cx_trial_no_ack, cx_trial_no_release;
+ #define TEST_CX_GDSCR 0x02c9106cul
+ #define TEST_CX_HW    0x02c91540ul
+@@ -123,6 +125,7 @@
+ 	}
+ 	if (address >= 0x18220000 && address < 0x18224000) {
+ 		assert(rsc_locked);
++		if (address == history_changed && ++history_reads == 2) *reg(address) ^= 1;
+ 	}
+ 	if (read_count < sizeof(first_reads) / sizeof(first_reads[0])) {
+ 		first_reads[read_count] = address;
+@@ -721,6 +724,80 @@
+ }
+ 
+ static void
++a640_history_setup(void)
++{
++	a640_valid_db();
++	vm_offset_t base = 0x18220000, t0 = base + 0xd00, t1 = t0 + 672;
++	*reg(base + 0xc) = 0x800c8104;
++	*reg(t0 + TCS_STATUS) = *reg(t1 + TCS_STATUS) = 1;
++	*reg(t0 + TCS_CMD_ADDR(5)) = 0x50000;
++	*reg(t0 + TCS_CMD_ADDR(15)) = 0x30020;
++	*reg(t0 + TCS_CMD_MSGID(15)) = MSGID_WRITE_4_BYTES | MSGID_RESPONSE;
++	*reg(t0 + TCS_CMD_DATA(15)) = 1;
++	*reg(t1 + TCS_CMD_ENABLE) = 3;
++	*reg(t1 + TCS_CMD_ADDR(0)) = *reg(t1 + TCS_CMD_ADDR(1)) = 0x30030;
++	*reg(t1 + TCS_CMD_DATA(0)) = 0x20;
++	*reg(t1 + TCS_CMD_MSGID(1)) = MSGID_WRITE_4_BYTES;
++	*reg(t1 + TCS_CMD_DATA(1)) = 9; /* write with an index outside the published MX table */
++}
++
++static void
++a640_history(void)
++{
++	a640_history_setup();
++	a640_init("adreno_rsc_state=2");
++	CHECK(rsc_locks == 1 && !rsc_locked && io_maps == 3 && io_unmaps == 3 && !write_count && !scm_calls,
++	    "history is captured once under the RPMh lock");
++	CHECK(logged("TCS0 slot=15 cx.lvl enabled=0 MSGID=0x10108 DATA=0x1 comparable=1") &&
++	    logged("TCS1 slot=0 mx.lvl enabled=1 MSGID=0 DATA=0x20 comparable=0") &&
++	    logged("TCS1 slot=1 mx.lvl enabled=1 MSGID=0x10008 DATA=0x9 comparable=0"), "disabled/enabled entries; framing and index");
++	CHECK(logged("TCS0 CMD_ENABLE=0 nonzero=2 matches=1 comparable=1") &&
++	    logged("TCS1 CMD_ENABLE=0x3 nonzero=2 matches=2 comparable=0"), "nonzero and comparable counts");
++	unsigned slots[2][16] = {{0}};
++	CHECK(read_count < 256, "entire trace fits");
++	for (unsigned i = 2; i < read_count; i++) {
++		vm_offset_t addr = first_reads[i];
++		if (addr == 0x1822000c) continue;
++		bool allowed = false;
++		for (unsigned n = 0; n < 2; n++) {
++			vm_offset_t t = 0x18220d00 + n * 672;
++			allowed |= addr == t + TCS_STATUS || addr == t + TCS_CMD_ENABLE;
++			for (unsigned j = 0; j < 16; j++) {
++				if (addr == t + TCS_CMD_ADDR(j)) { slots[n][j]++; allowed = true; }
++				if ((!n && j == 15) || (n && j < 2))
++					allowed |= addr == t + TCS_CMD_MSGID(j) || addr == t + TCS_CMD_DATA(j);
++			}
++		}
++		CHECK(allowed, "history never reads non-target data or outside ACTIVE sets");
++	}
++	for (unsigned n = 0; n < 2; n++)
++		for (unsigned j = 0; j < 16; j++) CHECK(slots[n][j] == 2, "all 32 address words compared");
++}
++
++static void
++a640_history_unstable(void)
++{
++	vm_offset_t t = 0x18220d00;
++	const vm_offset_t changes[] = { 0x1822000c, t+TCS_STATUS, t+TCS_CMD_ENABLE, t+TCS_CMD_ADDR(5),
++	    t+TCS_CMD_ADDR(15), t+TCS_CMD_MSGID(15), t+TCS_CMD_DATA(15) };
++	for (unsigned n = 0; n < sizeof(changes)/sizeof(changes[0]); n++) {
++		a640_history_setup();
++		history_changed = changes[n];
++		history_reads = 0;
++		a640_init("adreno_rsc_state=2");
++		CHECK(history_reads >= 2 && logged("RSC history unavailable") && !logged("ACTIVE=2 slots=16 idle=1 stable=1"),
++		    "changed address %#lx makes the whole observation inconclusive", (unsigned long)changes[n]);
++	}
++	history_changed = 0;
++	a640_history_setup();
++	*reg(t + 672 + TCS_STATUS) = 0;
++	read_count = 0;
++	a640_init("adreno_rsc_state=2");
++	CHECK(read_count == 5 && !write_count && !rsc_locked && io_maps == io_unmaps,
++	    "busy second ACTIVE window prevents access to every slot of both windows");
++}
++
++static void
+ a640_refused(void)
+ {
+ 	a640_board.name = "other";
+@@ -1064,7 +1141,7 @@
+ 		{ "a640_rpmh", a640_rpmh }, { "a640_rpmh_bad_descriptor", a640_rpmh_bad_descriptor },
+ 		{ "a640_axi_vote", a640_axi_vote },
+ 		{ "a640_parent", a640_parent }, { "a640_qmp", a640_qmp },
+-		{ "a640_rsc", a640_rsc }, { "a640_hfi_plan", a640_hfi_plan },
++		{ "a640_history", a640_history }, { "a640_history_unstable", a640_history_unstable }, { "a640_rsc", a640_rsc }, { "a640_hfi_plan", a640_hfi_plan },
+ 		{ "a640_cx_trial_success", a640_cx_trial_success }, { "a640_cx_trial_refused", a640_cx_trial_refused },
+ 		{ "a640_cx_trial_timeout", a640_cx_trial_timeout }, { "a640_gmu_parent", a640_gmu_parent },
+ 		{ "a640_gmu_parent_changed", a640_gmu_parent_changed },

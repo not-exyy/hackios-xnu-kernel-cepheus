@@ -1,0 +1,14 @@
+{
+  "u-boot.bin": {
+    "bytes": 1488176,
+    "sha256": "78bd009424ddf6b25990d482a9e15d99530fcfe874e4b9877ffda3c918a317fb"
+  },
+  "u-boot.dtb": {
+    "bytes": 99744,
+    "sha256": "61271bcdd271dae178bb24f81ebd2339a0bba6ef7c1a9bd9c7d29541e35f6841"
+  },
+  ".config": {
+    "bytes": 50527,
+    "sha256": "28bfd8dd0039e823572f1fc582ae7deba7093cb36bbcc0e32647b651d97fa177"
+  }
+}

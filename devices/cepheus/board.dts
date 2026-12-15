@@ -1,0 +1,64 @@
+/dts-v1/;
+
+// Xiaomi Mi 9. Started by the HakiOS device tool from Mu-Silicium's reference DTB.
+// The framebuffer base and boot image format were checked on the Mi 9.
+/ {
+	name = "cepheus";                       // what the loader puts in /chosen/darwin-board
+	description = "Xiaomi Mi 9";
+	soc = "sm8150";
+
+	// Mu-Silicium e51cd87, Resources/Configs/cepheus.toml.
+	uefi {
+		fd-base = <0x9fc00000>;
+		fd-size = <0x00300000>;
+		header-version = <1>;
+	};
+
+	// GOP reported by the loader during the first RAM boot on the Mi 9.
+	loader {
+		fb-base = <0x9c000000>;
+	};
+
+	// The verified LUN0 GPT entry. Only the two var_store archive slots may be written.
+	storage {
+		type-guid = "7c3457ef-0000-11aa-aa11-00306543ecac";
+		unique-guid = "15d76ab0-f05f-44fd-b95e-3df461845137";
+		first-lba = <5637632>;
+		last-lba = <14026746>;
+		write-first = <2097152>;
+		write-end = <3145728>;
+	};
+
+	boot {
+		fastboot-product = "cepheus";
+		cpus = <1>;
+		// The cepheus DTB's virtual timer is PPI 3 (GIC INTID 19).
+		bootargs = "gpu=0", "ufs=0", "ufs_write=0", "vtimer_intid=19";
+	};
+
+	// ST FTM5 on SE17 GPIO55/56. touchscreen=-1 probes, touchscreen=1 enables physical input.
+	features = "touch-ftm5-cepheus", "buttons-pmic", "gpu-a640", "adsp";
+
+	// Qualcomm PIL region in the stock cepheus device tree.
+	adsp {
+		firmware = "fw";
+		memory = <0x8be00000>;
+		memory-size = <0x02200000>;
+	};
+
+	// PM8150 SID0 power-on@800 and pinctrl@c000 GPIO6 in the cepheus DTB.
+	// ai_key is active-low SM8150 GPIO97 in the NORTH tile (0x03900000).
+	buttons {
+		pon = <0x008>;
+		pon-name = "PM8150 power-on block";
+		volume-up = <0x0c5>;
+		volume-up-name = "GPIO6 of the PM8150";
+		ringer-gpio-reg = <0x03961000>;
+		ringer-debounce-ms = <39>;
+	};
+
+	// Recovery uses software brightness. The A640 Metal profile opts into EA8076 DCS.
+	backlight {
+		type = "soft";
+	};
+};

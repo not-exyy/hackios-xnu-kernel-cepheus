@@ -1,0 +1,187 @@
+diff --git a/cmd/hakios.c b/cmd/hakios.c
+index edf2afa0..4ce82574 100644
+--- a/cmd/hakios.c
++++ b/cmd/hakios.c
+@@ -137,29 +137,36 @@ static int take_loader_from_payload(const u8 *data, ulong size)
+ static int take_payload(const void *data, ulong size)
+ {
+ 	const u32 *head = data;
++	static bool payload_reserved;
+ 	phys_addr_t addr = PAYLOAD_BASE;
++	int ret;
+ 
+ 	if (size < 8 || head[0] != XNUP_MAGIC || head[1] > size - 8) {
+ 		printf("[oosexgang] hakios: not an XNUP payload\n");
+ 		return -EINVAL;
+ 	}
+-	size = head[1] + 8;
++	size = (ulong)head[1] + 8;
+ 	if (size > PAYLOAD_MAX) {
+ 		printf("[oosexgang] hakios: payload of %lu bytes is over %u\n", size, PAYLOAD_MAX);
+ 		return -E2BIG;
+ 	}
+-	/*
+-	 * The device tree keeps PAYLOAD_BASE reserved (hakios-payload@f0000000), so this succeeds only on a U-Boot
+-	 * that does not: then nothing else took it either.
+-	 */
+-	lmb_alloc_mem(LMB_MEM_ALLOC_ADDR, 0, &addr, SZ_64M, LMB_NONE);
+-	memcpy(map_sysmem(PAYLOAD_BASE, size), data, size);
++	/* The whole window includes the panic log at its upper end. */
++	if (!payload_reserved) {
++		ret = lmb_alloc_mem(LMB_MEM_ALLOC_ADDR, 0, &addr, SZ_64M,
++				    LMB_NOOVERWRITE);
++		if (ret) {
++			printf("hakios: XNUP reservation failed (%d)\n", ret);
++			return ret;
++		}
++		payload_reserved = true;
++	}
++	memmove(map_sysmem(PAYLOAD_BASE, size), data, size);
+ 	/* the loader runs with its own view of the caches (and the kernel with the MMU off at first) */
+ 	flush_dcache_range(PAYLOAD_BASE, PAYLOAD_BASE + ALIGN(size, ARCH_DMA_MINALIGN));
+ 	payload_size = size;
+ 	printf("[oosexgang] hakios: payload of %lu bytes at %#lx\n", size, PAYLOAD_BASE);
+ 	/* a payload that carries its loader needs no other; one that does not keeps the loader there was */
+-	take_loader_from_payload(data, size);
++	take_loader_from_payload(map_sysmem(PAYLOAD_BASE, size), size);
+ 	return 0;
+ }
+ 
+diff --git a/drivers/scsi/scsi.c b/drivers/scsi/scsi.c
+index 50e7d749..6b5e0019 100644
+--- a/drivers/scsi/scsi.c
++++ b/drivers/scsi/scsi.c
+@@ -51,11 +51,11 @@ void scsi_setup_read16(struct scsi_cmd *pccb, lbaint_t start,
+ 	pccb->cmd[7] = (unsigned char)(start >> 16) & 0xff;
+ 	pccb->cmd[8] = (unsigned char)(start >> 8) & 0xff;
+ 	pccb->cmd[9] = (unsigned char)start & 0xff;
+-	pccb->cmd[10] = 0;
+-	pccb->cmd[11] = (unsigned char)(blocks >> 24) & 0xff;
+-	pccb->cmd[12] = (unsigned char)(blocks >> 16) & 0xff;
+-	pccb->cmd[13] = (unsigned char)(blocks >> 8) & 0xff;
+-	pccb->cmd[14] = (unsigned char)blocks & 0xff;
++	pccb->cmd[10] = (unsigned char)(blocks >> 24);
++	pccb->cmd[11] = (unsigned char)(blocks >> 16);
++	pccb->cmd[12] = (unsigned char)(blocks >> 8);
++	pccb->cmd[13] = (unsigned char)blocks;
++	pccb->cmd[14] = 0;
+ 	pccb->cmd[15] = 0;
+ 	pccb->cmdlen = 16;
+ 	pccb->msgout[0] = SCSI_IDENTIFY; /* NOT USED */
+@@ -63,7 +63,7 @@ void scsi_setup_read16(struct scsi_cmd *pccb, lbaint_t start,
+ 	      pccb->cmd[0], pccb->cmd[1],
+ 	      pccb->cmd[2], pccb->cmd[3], pccb->cmd[4], pccb->cmd[5],
+ 	      pccb->cmd[6], pccb->cmd[7], pccb->cmd[8], pccb->cmd[9],
+-	      pccb->cmd[11], pccb->cmd[12], pccb->cmd[13], pccb->cmd[14]);
++	      pccb->cmd[10], pccb->cmd[11], pccb->cmd[12], pccb->cmd[13]);
+ }
+ #endif
+ 
+diff --git a/drivers/ufs/ufs-uclass.c b/drivers/ufs/ufs-uclass.c
+index 6a51f337..1b05d58b 100644
+--- a/drivers/ufs/ufs-uclass.c
++++ b/drivers/ufs/ufs-uclass.c
+@@ -1023,12 +1023,37 @@ static int ufshcd_copy_query_response(struct ufs_hba *hba)
+ /**
+  * ufshcd_exec_dev_cmd - API for sending device management requests
+  */
++/* Diagnostic build: device initialization handshake plus read-only queries. */
++static bool diagnostic_ufs_request_allowed(enum dev_cmd_type type,
++					   const struct utp_upiu_query *q)
++{
++	if (type == DEV_CMD_TYPE_NOP)
++		return true;
++	if (type != DEV_CMD_TYPE_QUERY)
++		return false;
++
++	switch (q->opcode) {
++	case UPIU_QUERY_OPCODE_READ_DESC:
++	case UPIU_QUERY_OPCODE_READ_ATTR:
++	case UPIU_QUERY_OPCODE_READ_FLAG:
++		return true;
++	case UPIU_QUERY_OPCODE_SET_FLAG:
++		return q->idn == QUERY_FLAG_IDN_FDEVICEINIT &&
++		       !q->index && !q->selector;
++	default:
++		return false;
++	}
++}
++
+ static int ufshcd_exec_dev_cmd(struct ufs_hba *hba, enum dev_cmd_type cmd_type,
+ 			       int timeout)
+ {
+ 	int err;
+ 	int resp;
+ 
++	if (!diagnostic_ufs_request_allowed(cmd_type, &hba->dev_cmd.query.request.upiu_req))
++		return -EROFS;
++
+ 	err = ufshcd_comp_devman_upiu(hba, cmd_type);
+ 	if (err)
+ 		return err;
+@@ -1656,6 +1681,30 @@ static void prepare_prdt_table(struct ufs_hba *hba, struct scsi_cmd *pccb)
+ 	ufshcd_cache_flush(req_desc, sizeof(*req_desc));
+ }
+ 
++/* The only data UPIU submission path. Reject unrecognized CDBs before DMA. */
++static bool diagnostic_scsi_read_allowed(const struct scsi_cmd *cmd)
++{
++	if (cmd->cmd[0] == SCSI_TST_U_RDY)
++		return cmd->cmdlen == 6 && cmd->dma_dir == DMA_NONE && !cmd->datalen;
++	if (cmd->dma_dir != DMA_FROM_DEVICE)
++		return false;
++
++	switch (cmd->cmd[0]) {
++	case SCSI_INQUIRY:
++	case SCSI_REQ_SENSE:
++		return cmd->cmdlen == 6;
++	case SCSI_READ10:
++	case SCSI_RD_CAPAC10:
++		return cmd->cmdlen == 10;
++	case SCSI_READ16:
++		return cmd->cmdlen == 16;
++	case SCSI_RD_CAPAC16:
++		return cmd->cmdlen == 16 && cmd->cmd[1] == 0x10;
++	default:
++		return false;
++	}
++}
++
+ static int ufs_scsi_exec(struct udevice *scsi_dev, struct scsi_cmd *pccb)
+ {
+ 	struct ufs_hba *hba = dev_get_uclass_priv(scsi_dev->parent);
+@@ -1663,6 +1712,9 @@ static int ufs_scsi_exec(struct udevice *scsi_dev, struct scsi_cmd *pccb)
+ 	int ocs, result = 0;
+ 	u8 scsi_status;
+ 
++	if (!diagnostic_scsi_read_allowed(pccb))
++		return -EROFS;
++
+ 	ufshcd_prepare_req_desc_hdr(hba, &upiu_flags, pccb->dma_dir);
+ 	ufshcd_prepare_utp_scsi_cmd_upiu(hba, pccb, upiu_flags);
+ 	prepare_prdt_table(hba, pccb);
+diff --git a/include/scsi.h b/include/scsi.h
+index 2520a8b8..1d9f1893 100644
+--- a/include/scsi.h
++++ b/include/scsi.h
+@@ -157,7 +157,7 @@ struct scsi_cmd {
+ #define SCSI_MED_REMOVL	0x1E		/* Prevent/Allow medium Removal (O) */
+ #define SCSI_READ6		0x08		/* Read 6-byte (MANDATORY) */
+ #define SCSI_READ10		0x28		/* Read 10-byte (MANDATORY) */
+-#define SCSI_READ16	0x48
++#define SCSI_READ16	0x88
+ #define SCSI_RD_CAPAC	0x25		/* Read Capacity (MANDATORY) */
+ #define SCSI_RD_CAPAC10	SCSI_RD_CAPAC	/* Read Capacity (10) */
+ #define SCSI_RD_CAPAC16	0x9e		/* Read Capacity (16) */
+diff --git a/lib/efi_loader/efi_disk.c b/lib/efi_loader/efi_disk.c
+index 4a3ace3a..54fa71a3 100644
+--- a/lib/efi_loader/efi_disk.c
++++ b/lib/efi_loader/efi_disk.c
+@@ -548,6 +548,7 @@ static efi_status_t efi_disk_add_dev(
+ 	/* Fill in EFI IO Media info (for read/write callbacks) */
+ 	diskobj->media.removable_media = desc->removable;
+ 	diskobj->media.media_present = 1;
++	diskobj->media.read_only = desc->uclass_id == UCLASS_SCSI;
+ 	/*
+ 	 * MediaID is just an arbitrary counter.
+ 	 * We have to change it if the medium is removed or changed.

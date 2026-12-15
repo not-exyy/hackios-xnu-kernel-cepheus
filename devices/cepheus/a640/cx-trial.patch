@@ -1,0 +1,305 @@
+diff --git a/drivers/board/adreno.c b/drivers/board/adreno.c
+index 98e6bfe500d754cb6f47c0cc1dca82898e82b0e1..b1a1733be3330ed28e481b2e4face228e4b55cf7 100644
+--- a/drivers/board/adreno.c
++++ b/drivers/board/adreno.c
+@@ -486,6 +486,7 @@ adreno640_report_perf(void)
+ #include "adreno640_socinfo.h"
+ #include "adreno640_firmware.h"
+ #include "adreno640_parent.h"
++#include "adreno640_cx_trial.h"
+ #include "adreno640_rsc.h"
+ 
+ /* SM8150 gcc_ddrss_gpu_axi_clk is a voted clk_branch2. The boot probe is
+@@ -533,17 +534,18 @@ adreno640_probe(void)
+ 	};
+ 	const struct hakios_board *board = hakios_board();
+ 	uint32_t inventory = 0, socinfo = 0, firmware = 0, pas_caps = 0, requested = 0, start = 0;
+-	uint32_t rsc_state = 0, hfi_plan = 0;
++	uint32_t rsc_state = 0, hfi_plan = 0, cx_trial = 0;
+ 
+ 	PE_parse_boot_argn("adreno_profile", &inventory, sizeof(inventory));
+ 	PE_parse_boot_argn("adreno_socinfo", &socinfo, sizeof(socinfo));
+ 	PE_parse_boot_argn("adreno_firmware", &firmware, sizeof(firmware));
+ 	PE_parse_boot_argn("adreno_pas_caps", &pas_caps, sizeof(pas_caps));
++	PE_parse_boot_argn("adreno_cx_trial", &cx_trial, sizeof(cx_trial));
+ 	PE_parse_boot_argn("adreno_hfi_plan", &hfi_plan, sizeof(hfi_plan));
+ 	PE_parse_boot_argn("adreno_rsc_state", &rsc_state, sizeof(rsc_state));
+ 	PE_parse_boot_argn("adreno", &requested, sizeof(requested));
+ 	PE_parse_boot_argn("gpu", &start, sizeof(start));
+-	if (!inventory && !socinfo && !firmware && !pas_caps && !rsc_state && !hfi_plan && !requested && !start) {
++	if (!inventory && !socinfo && !firmware && !pas_caps && !rsc_state && !hfi_plan && !cx_trial && !requested && !start) {
+ 		return;
+ 	}
+ 	if (strcmp(board->name, "cepheus") || strcmp(board->soc, "sm8150") ||
+@@ -554,6 +556,14 @@ adreno640_probe(void)
+ 	printf("adreno: cepheus reference profile: A640 Gen2, chip %#x, GMEM %u bytes, SQE %s, GMU %s, ZAP %s\n",
+ 	    adreno640_cepheus.chip_id, adreno640_cepheus.gmem_bytes, adreno640_cepheus.sqe,
+ 	    adreno640_cepheus.gmu, adreno640_cepheus.zap);
++	if (cx_trial) {
++		uint32_t metal = 0;
++		PE_parse_boot_argn("metal", &metal, sizeof(metal));
++		if (cx_trial != 1 || start || metal || requested || socinfo || inventory || firmware || pas_caps || rsc_state || hfi_plan) {
++			printf("adreno: A640 CX trial requires an isolated diagnostic boot\n");
++			return;
++		}
++	}
+ 	if (start || requested > 5) {
+ 		printf("adreno: A640 power and command submission are unimplemented; using software rendering\n");
+ 		return;
+@@ -566,7 +576,7 @@ adreno640_probe(void)
+ 		adreno640_probe_pas_caps();
+ 		return;
+ 	}
+-	if (inventory || (!socinfo && !rsc_state && !hfi_plan && requested == 0)) {
++	if (inventory || (!socinfo && !rsc_state && !hfi_plan && !cx_trial && requested == 0)) {
+ 		return;
+ 	}
+ 	if (board->clocks.gcc != 0x00100000) {
+@@ -607,7 +617,9 @@ adreno640_probe(void)
+ 		uint32_t value = rd(base + (branches[i].offset - page));
+ 		printf("adreno: GCC %s CBCR %#x\n", branches[i].name, value);
+ 	}
+-	if (requested >= 2 && adreno640_probe_rpmh(NULL, NULL) && requested == 3) {
++	if (cx_trial) {
++		adreno640_cx_trial(base + (GCC_GPU_CFG_AHB_CBCR - page));
++	} else if (requested >= 2 && adreno640_probe_rpmh(NULL, NULL) && requested == 3) {
+ 		adreno640_test_axi_clock(base + (GCC_DDRSS_GPU_AXI_CBCR - page));
+ 	}
+ 	ml_io_unmap(base, length);
+diff --git a/drivers/board/adreno640_cx_trial.h b/drivers/board/adreno640_cx_trial.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..3182510d21aad6e97f4c74c8bd49fe408902bd7e
+--- /dev/null
++++ b/drivers/board/adreno640_cx_trial.h
+@@ -0,0 +1,116 @@
++/* SPDX-License-Identifier: APSL-2.0
++ * Cepheus opt-in test, based on the Desktop donor's step_cx_power() and
++ * release in gpu_block_stop(). Only the GPUCC CX switch is operated.
++ */
++#ifndef HAKIOS_ADRENO640_CX_TRIAL_H
++#define HAKIOS_ADRENO640_CX_TRIAL_H
++
++#define A640_CX_GDSCR_PHYS  0x02c9106cul
++#define A640_CX_HW_PHYS     0x02c91540ul
++#define A640_CX_GDSCR_OFF   0x00222001u
++#define A640_CX_HW_OFF      0x00005ff4u
++#define A640_CX_PWR_ON      (1u << 31)
++#define A640_CX_HW_CONTROL  (1u << 1)
++#define A640_CX_SW_COLLAPSE 1u
++
++struct a640_cx_sample { uint32_t gdscr, hw; };
++
++static bool
++a640_cfg_ahb_on(vm_offset_t cfg)
++{
++	return (rd(cfg) & (CBCR_ENABLE | CBCR_OFF)) == CBCR_ENABLE;
++}
++
++static bool
++a640_cx_read(vm_offset_t cfg, vm_offset_t gdscr, struct a640_cx_sample *s)
++{
++	if (!a640_cfg_ahb_on(cfg)) {
++		printf("adreno: A640 CX trial: CFG_AHB unavailable\n");
++		return false;
++	}
++	s->gdscr = rd(gdscr);
++	s->hw = rd(gdscr + A640_CX_HW_PHYS - A640_CX_GDSCR_PHYS);
++	return true;
++}
++
++static bool
++a640_cx_off(struct a640_cx_sample s)
++{
++	return s.gdscr == A640_CX_GDSCR_OFF && s.hw == A640_CX_HW_OFF;
++}
++
++static bool
++a640_cx_wait(vm_offset_t cfg, vm_offset_t gdscr, bool on, struct a640_cx_sample *s)
++{
++	unsigned polls = on ? 500 : 1000;
++	for (unsigned i = 0; i < polls; i++) {
++		if (!a640_cx_read(cfg, gdscr, s)) {
++			return false;
++		}
++		if (on) {
++			if (!(s->gdscr & (A640_CX_SW_COLLAPSE | A640_CX_HW_CONTROL)) &&
++			    (s->gdscr & s->hw & A640_CX_PWR_ON)) {
++				return true;
++			}
++		} else if (a640_cx_off(*s)) {
++			return true;
++		}
++		spin_us(100);
++	}
++	return false;
++}
++
++static void
++adreno640_cx_trial(vm_offset_t cfg)
++{
++	struct a640_cx_sample s = { 0 };
++	const vm_offset_t page = A640_CX_GDSCR_PHYS & ~(vm_offset_t)PAGE_MASK;
++	const vm_size_t size = round_page(A640_CX_HW_PHYS + sizeof(uint32_t) - page);
++
++	if (!a640_cfg_ahb_on(cfg)) {
++		printf("adreno: A640 CX trial: CFG_AHB unavailable before GPUCC\n");
++		return;
++	}
++	vm_offset_t mapped = ml_io_map_unmappable(page, size, VM_WIMG_IO);
++	if (!mapped) {
++		printf("adreno: A640 CX trial: GPUCC mapping failed\n");
++		return;
++	}
++	const vm_offset_t gdscr = mapped + (A640_CX_GDSCR_PHYS - page);
++	printf("adreno: A640 CX trial: sampling GPUCC CX GDSCR and HW_CTRL\n");
++	if (!a640_cx_read(cfg, gdscr, &s)) {
++		goto done;
++	}
++	printf("adreno: A640 CX trial: initial GDSCR=%#x HW_CTRL=%#x\n", s.gdscr, s.hw);
++	if (!a640_cx_off(s)) {
++		printf("adreno: A640 CX trial: initial state differs from donor; no request\n");
++		goto done;
++	}
++	printf("adreno: A640 CX trial: requesting CX on\n");
++	if (!a640_cx_read(cfg, gdscr, &s) || !a640_cx_off(s)) {
++		printf("adreno: A640 CX trial: state changed before request\n");
++		goto done;
++	}
++	wr(gdscr, s.gdscr & ~A640_CX_SW_COLLAPSE);
++	bool ack = a640_cx_wait(cfg, gdscr, true, &s);
++	printf("adreno: A640 CX trial: on=%u GDSCR=%#x HW_CTRL=%#x\n", (unsigned)ack, s.gdscr, s.hw);
++
++	/* Even a timed-out ON transition may have latched our request. Always
++	 * inspect its current value and preserve every other bit on release. */
++	if (!a640_cx_read(cfg, gdscr, &s) || s.gdscr == ~0u || s.hw == ~0u ||
++	    (s.gdscr & A640_CX_HW_CONTROL)) {
++		printf("adreno: A640 CX trial: cannot establish software control for release\n");
++		goto done;
++	}
++	if (!(s.gdscr & A640_CX_SW_COLLAPSE)) {
++		printf("adreno: A640 CX trial: restoring SW_COLLAPSE\n");
++		wr(gdscr, s.gdscr | A640_CX_SW_COLLAPSE);
++	}
++	bool restored = a640_cx_wait(cfg, gdscr, false, &s);
++	printf("adreno: A640 CX trial: on=%u restored=%u GDSCR=%#x HW_CTRL=%#x\n",
++	    (unsigned)ack, (unsigned)restored, s.gdscr, s.hw);
++done:
++	ml_io_unmap(mapped, size);
++}
++
++#endif
+diff --git a/workbench/adreno_driver_test.c b/workbench/adreno_driver_test.c
+index c236cbc6525e4badcd7c3e49e1ea7a3878ab3f07..69a854b4479a81dd59362f114d6c5d968c9ce8f7 100644
+--- a/workbench/adreno_driver_test.c
++++ b/workbench/adreno_driver_test.c
+@@ -89,6 +89,9 @@ static bool frames_run;                 /* the display interface's frame counter
+ static unsigned frame_reads;
+ static unsigned read_count;
+ static vm_offset_t first_reads[64];
++static bool cx_trial_testing, cx_trial_no_ack, cx_trial_no_release;
++#define TEST_CX_GDSCR 0x02c9106cul
++#define TEST_CX_HW    0x02c91540ul
+ static bool rsc_locked;
+ static unsigned rsc_locks;
+ 
+@@ -98,6 +101,10 @@ void hakios_rpmh_unlock(void) { assert(rsc_locked); rsc_locked = false; }
+ uint32_t
+ hakios_test_rd(vm_offset_t address)
+ {
++	if (cx_trial_testing) {
++		assert(address == GCC + 0x71004 || address == GCC + 0x7100c || address == GCC + 0x71018 ||
++		    address == GCC + 0x71154 || address == TEST_CX_GDSCR || address == TEST_CX_HW);
++	}
+ 	if (address >= 0x18220000 && address < 0x18224000) {
+ 		assert(rsc_locked);
+ 	}
+@@ -122,6 +129,18 @@ hakios_test_wr(vm_offset_t address, uint32_t value)
+ 		writes[write_count].value = value;
+ 	}
+ 	write_count++;
++	if (cx_trial_testing) {
++		assert(address == TEST_CX_GDSCR);
++		if (value & 1) {
++			if (!cx_trial_no_release) {
++				value = 0x00222001;
++				*reg(TEST_CX_HW) = 0x00005ff4;
++			}
++		} else if (!cx_trial_no_ack) {
++			value = 0xf8222000;
++			*reg(TEST_CX_HW) = 0x80001fe0;
++		}
++	}
+ 	if (address == 0x17c0000c && qmp_peer) {
+ 		const vm_offset_t base = 0x0c300000;
+ 		*reg(base + QMP_OUR_LINK_ACK) = *reg(base + QMP_OUR_LINK);
+@@ -402,6 +421,61 @@ a640_hfi_plan(void)
+ 	CHECK(canary_whole() && gpu_profile == NULL, "preserve command database and software renderer");
+ }
+ 
++static void
++a640_trial_initial(void)
++{
++	cx_trial_testing = true;
++	*reg(GCC + 0x71004) = 1;
++	*reg(TEST_CX_GDSCR) = 0x00222001;
++	*reg(TEST_CX_HW) = 0x00005ff4;
++}
++
++static void
++a640_cx_trial_success(void)
++{
++	a640_trial_initial();
++	a640_init("gpu=0 metal=0 adreno_cx_trial=1");
++	CHECK(write_count == 2 && writes[0].value == 0x00222000 && writes[1].value == 0xf8222001,
++	    "change only SW_COLLAPSE in the current value in each direction");
++	CHECK(logged("on=1 restored=1 GDSCR=0x222001 HW_CTRL=0x5ff4") && io_maps == 2 &&
++	    io_unmaps == io_maps && !scm_calls && !gpu_profile, "qualified ack, restored baseline and software rendering");
++}
++
++static void
++a640_cx_trial_refused(void)
++{
++	a640_trial_initial();
++	a640_init("adreno_cx_trial=1 metal=1");
++	a640_init("adreno_cx_trial=2");
++	a640_init("adreno_cx_trial=1 adreno=3");
++	CHECK(read_count == 0 && io_maps == 0, "exclusive opt-in required");
++	*reg(GCC + 0x71004) = 0x80000001;
++	a640_init("adreno_cx_trial=1");
++	CHECK(io_maps == 1 && read_count == 5, "halted cfg AHB prevents GPUCC mapping");
++	*reg(GCC + 0x71004) = 1;
++	*reg(TEST_CX_HW) = 0x80005ff4;
++	a640_init("adreno_cx_trial=1");
++	*reg(TEST_CX_HW) = 0x5ff4;
++	*reg(TEST_CX_GDSCR) |= 2;
++	a640_init("adreno_cx_trial=1");
++	CHECK(!write_count && io_unmaps == io_maps && logged("initial state differs"), "no writes with foreign or inconsistent state");
++}
++
++static void
++a640_cx_trial_timeout(void)
++{
++	a640_trial_initial();
++	cx_trial_no_ack = true;
++	a640_init("adreno_cx_trial=1");
++	CHECK(write_count == 2 && writes[1].value == 0x00222001 &&
++	    logged("on=0 restored=1") && read_count < 1600, "unacknowledged request rolled back within poll bound");
++	cx_trial_no_ack = false;
++	cx_trial_no_release = true;
++	a640_init("adreno_cx_trial=1");
++	CHECK(write_count == 4 && logged("on=1 restored=0") && read_count < 4700 && io_maps == io_unmaps,
++	    "stuck status reported after bounded release, with no further writes");
++}
++
+ static void
+ a640_axi_vote(void)
+ {
+@@ -900,6 +974,8 @@ main(int argc, char **argv)
+ 		{ "a640_axi_vote", a640_axi_vote },
+ 		{ "a640_parent", a640_parent }, { "a640_qmp", a640_qmp },
+ 		{ "a640_rsc", a640_rsc }, { "a640_hfi_plan", a640_hfi_plan },
++		{ "a640_cx_trial_success", a640_cx_trial_success }, { "a640_cx_trial_refused", a640_cx_trial_refused },
++		{ "a640_cx_trial_timeout", a640_cx_trial_timeout },
+ 		{ "faults_after_reset", faults_after_reset },
+ 		{ "quiesce_second_stream", quiesce_second_stream }, { "map_fails_between_levels", map_fails_between_levels },
+ 		{ "unmap_makes_no_tables", unmap_makes_no_tables }, { "stale_stop_measures_ahb", stale_stop_measures_ahb },

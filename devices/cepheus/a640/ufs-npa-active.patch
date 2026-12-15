@@ -1,0 +1,127 @@
+--- a/ufs-npa-available.h
++++ b/ufs-npa-available.h
+@@ -10,13 +10,14 @@
+ };
+ _Static_assert(offsetof(struct ufs_npa_protocol, available) == 112, "NPA availability ABI");
+ 
++static const efi_guid ufs_npa_guid = { 0x79d6c870, 0x725e, 0x489e,
++    { 0xa0, 0xa1, 0x27, 0xe7, 0xa5, 0xd0, 0xcb, 0x35 } };
++static const char *const ufs_npa_names[] = { "/clk/ipa", "/arc/client/rail_cx",
++    "/arc/client/rail_mx", "/vcs/vdd_gx" };
++
+ static void
+ ufs_npa_available(void)
+ {
+-	static const efi_guid guid = { 0x79d6c870, 0x725e, 0x489e,
+-	    { 0xa0, 0xa1, 0x27, 0xe7, 0xa5, 0xd0, 0xcb, 0x35 } };
+-	static const char *const names[] = { "/clk/ipa", "/arc/client/rail_cx",
+-	    "/arc/client/rail_mx", "/vcs/vdd_gx" };
+ 	const char *stage;
+ 	if (!PLAT || !str_eq(PLAT->name, "cepheus") || running_live || cores_left_on) {
+ 		fb_reply("FAIL", "requires quiescent cepheus");
+@@ -31,7 +32,7 @@
+ 		return;
+ 	}
+ 	const struct ufs_npa_protocol *npa = NULL;
+-	efi_status rc = BS->locate_protocol(&guid, NULL, (void **)&npa);
++	efi_status rc = BS->locate_protocol(&ufs_npa_guid, NULL, (void **)&npa);
+ 	if (rc || !npa || npa->revision != 0x10002 || !npa->available) {
+ 		fb_reply("FAIL", "NPA availability ABI 0x10002 unavailable");
+ 		return;
+@@ -39,10 +40,10 @@
+ 	char codes[4][2] = { {0} };
+ 	for (unsigned i = 0; i < 4; i++) {
+ 		uint32_t status = UINT32_MAX;
+-		rc = npa->available(names[i], &status);
++		rc = npa->available(ufs_npa_names[i], &status);
+ 		codes[i][0] = rc ? 'E' : status == 0 ? '+' : status == 2 ? '-' : '?';
+ 		print("npa-ufs: %s reads=%d %s efi=%x npa=%x\n", stage, npa_ufs_reads,
+-		    names[i], rc, (uint64_t)status);
++		    ufs_npa_names[i], rc, (uint64_t)status);
+ 	}
+ 	char result[60];
+ 	format_into(result, sizeof(result), "%s reads=%d ipa=%s cx=%s mx=%s gx=%s", stage,
+--- a/loader.c
++++ b/loader.c
+@@ -42,6 +42,10 @@
+ #include "src/partition_named.c"  /* a partition of the phone's storage, by its name */
+ #include "src/dsu_extents.c"      /* where the DSU image lies in userdata: Android's lp_metadata, read */
+ #include "src/dsu_place.c"        /* the DSU image found on the phone, and read through its extents */
++static void npa_active_poll(int watching_only);
++static void npa_active_prepare(void);
++static void npa_active_reset(void);
++static void npa_active_log(void);
+ static uint64_t npa_ufs_reads; /* successful XNU reads via EFI Block I/O in this run */
+ #include "src/ufs_service.c"      /* ufs=2, the service itself: the storage's units and partitions listed, the kernel's requests answered */
+ #include "src/charger_start.c"    /* the firmware's charger protocols found, the first reading (charger.c reads) */
+@@ -60,6 +64,7 @@
+ #include "src/download.c"         /* where a download over USB goes, and how much of it fits */
+ #include "src/gpt_snapshot.c"     /* read-only primary/backup GPT export; never repairs a table */
+ #include "ufs-npa-available.h"
++#include "ufs-npa-active.h"
+ #include "src/commands.c"         /* the commands taken over USB */
+ #include "src/ramfb.c"            /* QEMU's display in the shape of the phone's screen */
+ 
+--- a/src/run.c
++++ b/src/run.c
+@@ -48,6 +48,7 @@
+ 	struct payload_info pi;
+ 
+ 	npa_ufs_reads = 0;
++	npa_active_reset();
+ 	if (cores_left_on) {
+ 		print("a core of the last kernel is still running: no kernel is started over it (restart the phone: ./bench fresh)\n");
+ 		return 0;
+@@ -194,6 +195,7 @@
+ 	}
+ 	if (ufs_requested >= 2) {
+ 		block_start();
++		npa_active_prepare();
+ 	}
+ 	if (checkpoint == CHECKPOINT_SELFTEST) {
+ 		kernel_mpidr = this_mpidr;
+@@ -868,6 +870,7 @@
+ 	}
+ #undef KERNEL_WORDS
+ #undef IN_RAM
++	npa_active_log();
+ 	write_logs(klog, klog_len);
+ 	return 1;
+ }
+--- a/src/othercore_start.c
++++ b/src/othercore_start.c
+@@ -182,6 +182,9 @@
+ 		}
+ 		if (block_enabled) {
+ 			block_poll();
++			if (arrived && !status && running_live) {
++				npa_active_poll(watching_only);
++			}
+ 		}
+ 		usb_poll_command();
+ 		if (block_enabled) {
+@@ -192,6 +195,9 @@
+ 			 */
+ 			for (int k = 0; k < 64; k++) {
+ 				block_poll();
++				if (arrived && !status && running_live) {
++					npa_active_poll(watching_only);
++				}
+ 				for (volatile int i = 0; i < 300; i++) {
+ 				}
+ 			}
+--- a/src/commands.c
++++ b/src/commands.c
+@@ -19,7 +19,11 @@
+ 			fb_reply("OKAY", "");
+ 		} else if (starts_with(cmd, "getvar:")) {
+ 			const char *var = cmd + 7;
+-			if (str_eq(var, "npa-available")) {
++			if (str_eq(var, "npa-active-1")) {
++				npa_active_reply(0);
++			} else if (str_eq(var, "npa-active-256")) {
++				npa_active_reply(1);
++			} else if (str_eq(var, "npa-available")) {
+ 				ufs_npa_available();
+ 			} else if (str_eq(var, "product")) {
+ 				fb_reply("OKAY", "xnuloader");

@@ -1,0 +1,8 @@
+{
+  "kit": "build/cepheus-a640-vayu-port/offline-20261212/native-ca",
+  "manifest_sha256": "29276e5e6091695c7b700fce74285f4891b012ac0b464ea1ab9959160dce2034",
+  "touchscreen": 1,
+  "interactive": true,
+  "hardware_validation": "pending",
+  "limitation": "Offline candidate; new Metal code awaits Mi 9 validation. Bounded 300-second RAM boot."
+}

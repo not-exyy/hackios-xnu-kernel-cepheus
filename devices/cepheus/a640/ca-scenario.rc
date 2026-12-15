@@ -1,0 +1,10 @@
+/hakios/bin/rwtouch wait 115 flick 0.5 0.99 0.5 0.2 220 &
+/hakios/bin/rwtouch wait 150 swipe 0.85 0.5 0.15 0.5 300 &
+/hakios/bin/rwtouch wait 160 swipe 0.15 0.5 0.85 0.5 300 &
+/hakios/bin/rwtouch wait 175 tap 0.157 0.685 &
+/hakios/bin/rwtouch wait 200 flick 0.5 0.8 0.5 0.3 400 &
+/hakios/bin/rwtouch wait 215 flick 0.5 0.8 0.5 0.3 400 &
+/hakios/bin/rwtouch wait 230 flick 0.5 0.3 0.5 0.8 400 &
+/hakios/bin/rwtouch wait 245 flick 0.5 0.99 0.5 0.2 220 &
+/hakios/bin/rwtouch wait 265 tap 0.386 0.457 &
+exec /sbin/launchd.darwin

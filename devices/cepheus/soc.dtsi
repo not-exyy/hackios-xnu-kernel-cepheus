@@ -1,0 +1,75 @@
+/dts-v1/;
+
+// SM8150 addresses from Mu-Silicium's cepheus DTB.
+// See Documentation/porting.md before enabling hardware features.
+/ {
+	name = "sm8150";
+	description = "sm8150";
+
+	clocks {
+		gcc = <0x00100000>;             // qcom,gcc-sm8150-v2
+		gcc-disp-ahb-cbcr = <0xb00c>;
+		dispcc = <0x0af00000>;         // qcom,dispcc-sm8150
+		dispcc-mdss-gdscr = <0x3000>;
+		dispcc-mdss-ahb-cbcr = <0x2080>;
+		dispcc-mdss-pclk0-cbcr = <0x2004>;
+		dispcc-mdss-mdp-cbcr = <0x200c>;
+	};
+
+	display {
+		dsi0 = <0x0ae94000>;            // the first DSI controller (cell-index 0), reg "dsi_ctrl"
+	};
+
+	// SM8150 TLMM has separate GPIO banks. The HakiOS pins node requires a single base.
+
+	// Apps SMMU and msm-audio-ion, not the dedicated graphics SMMU.
+	smmu {
+		apps = <0x15000000>;
+		audio-stream = <0x1b21 0>;
+	};
+
+	ipc {
+		aoss = <0x0c300000>;
+		ipcc = <0>;  // SM8150 rings the APCS mailbox.
+		smem = <0x86000000>;
+		smem-size = <0x00200000>;
+		smem-lock = <0x01f43000>;
+	};
+
+	rpmh {
+		cmd-db = <0x85f20000>;
+		cmd-db-size = <0x00020000>;
+		rsc = <0x18220000>;
+		tcs-offset = <0x0d00>;
+	};
+
+	// The PMIC arbiter (qcom,spmi-pmic-arb), by its reg-names: for the features "buttons-pmic",
+	// "torch-pm8350c" and "camera-sm7325".
+	spmi {
+		core = <0x0c440000>;            // "core"
+		cnfg = <0x0c40a000>;            // "cnfg"
+		observer = <0x0e600000>;        // "obsrvr": reads
+		ee = <0>;                       // qcom,ee; optional, 0 if left out
+		channels = <0x0c600000>;        // "chnls": writes; optional, needed only by the drivers that write to a PMIC
+	};
+
+	// Temperature, for a board's thermal { }.
+	thermal {
+		tsens = <0x0c263000 0x0c265000>; // the TSENS controllers (at most eight), reg "tsens_tm_physical"
+	};
+
+	// What the loader (arch/arm64/boot/) tells the kernel of the machine, for boards with a loader { } section.
+	platform {
+		// Early platform window from the SM8150 HakiOS vayu reference.
+		io-base = <0x00400000>;
+		io-size = <0x3fc00000>;
+		gic-dist = <0x17a00000>;        // the arm,gic-v3 node's reg: its first entry
+		gic-redist = <0x17a60000>;      // ... its second
+		ufs = <0x01d84000>;             // optional: the UFS host controller (the ufshc node's reg "ufs_mem"), for the
+		                                // loader's and the kernel's own requests to the storage (ufs_native=)
+		psci = "smc";                   // the psci node's method: "smc" or "hvc"
+		cores = <8>;                    // the cpu@ nodes
+		core-shift = <8>;               // where the core's number is in its reg: 8 for 0x000, 0x100 ..., 0 for 0, 1 ...
+		small-cores = <0xf>;            // optional: a bit for each core of the lowest capacity-dmips-mhz
+	};
+};

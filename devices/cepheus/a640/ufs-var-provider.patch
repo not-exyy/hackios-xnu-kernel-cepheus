@@ -1,0 +1,78 @@
+--- a/lib/efi_loader/efi_disk.c
++++ b/lib/efi_loader/efi_disk.c
+@@ -19,6 +19,7 @@
+ #include <log.h>
+ #include <part.h>
+ #include <malloc.h>
++#include <scsi.h>
+ 
+ struct efi_system_partition efi_system_partition = {
+ 	.uclass_id = UCLASS_INVALID,
+@@ -96,6 +97,8 @@
+ 	return (bool)io->media->removable_media;
+ }
+ 
++#include <cepheus-var-provider.h>
++
+ enum efi_disk_direction {
+ 	EFI_DISK_READ,
+ 	EFI_DISK_WRITE,
+@@ -127,8 +130,7 @@
+ 			n = disk_blk_read(diskobj->header.dev, lba, blocks,
+ 					  buffer);
+ 		else
+-			n = disk_blk_write(diskobj->header.dev, lba, blocks,
+-					   buffer);
++			n = var_write(diskobj, lba, buffer_size, buffer);
+ 	} else {
+ 		/* dev is a block device (UCLASS_BLK) */
+ 		struct blk_desc *desc;
+@@ -137,7 +139,7 @@
+ 		if (direction == EFI_DISK_READ)
+ 			n = blk_dread(desc, lba, blocks, buffer);
+ 		else
+-			n = blk_dwrite(desc, lba, blocks, buffer);
++			return EFI_WRITE_PROTECTED;
+ 	}
+ 
+ 	/* We don't do interrupts, so check for timers cooperatively */
+@@ -241,7 +243,9 @@
+ 
+ 	if (!this)
+ 		return EFI_INVALID_PARAMETER;
+-	if (this->media->read_only)
++	if (!this->media || this->media->read_only || !this->media->logical_partition ||
++	    this->media->block_size != VAR_BS || this->media->last_block != 8389114 ||
++	    !buffer || !var_range(lba, buffer_size))
+ 		return EFI_WRITE_PROTECTED;
+ 	/* TODO: check for media changes */
+ 	if (media_id != this->media->media_id)
+@@ -548,7 +552,7 @@
+ 	/* Fill in EFI IO Media info (for read/write callbacks) */
+ 	diskobj->media.removable_media = desc->removable;
+ 	diskobj->media.media_present = 1;
+-	diskobj->media.read_only = desc->uclass_id == UCLASS_SCSI;
++	diskobj->media.read_only = !var_partition(desc, part, part_info, &diskobj->info);
+ 	/*
+ 	 * MediaID is just an arbitrary counter.
+ 	 * We have to change it if the medium is removed or changed.
+--- a/drivers/ufs/ufs-uclass.c
++++ b/drivers/ufs/ufs-uclass.c
+@@ -1705,6 +1705,8 @@
+ 	}
+ }
+ 
++extern bool cepheus_var_consume(struct udevice *scsi, const struct scsi_cmd *cmd);
++
+ static int ufs_scsi_exec(struct udevice *scsi_dev, struct scsi_cmd *pccb)
+ {
+ 	struct ufs_hba *hba = dev_get_uclass_priv(scsi_dev->parent);
+@@ -1712,7 +1714,7 @@
+ 	int ocs, result = 0;
+ 	u8 scsi_status;
+ 
+-	if (!diagnostic_scsi_read_allowed(pccb))
++	if (!diagnostic_scsi_read_allowed(pccb) && !cepheus_var_consume(scsi_dev, pccb))
+ 		return -EROFS;
+ 
+ 	ufshcd_prepare_req_desc_hdr(hba, &upiu_flags, pccb->dma_dir);

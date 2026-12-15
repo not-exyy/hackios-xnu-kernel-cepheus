@@ -1,0 +1,156 @@
+--- a/drivers/board/adreno.c
++++ b/drivers/board/adreno.c
+@@ -624,7 +624,7 @@
+ 		return;
+ 	}
+ 	if (socinfo) {
+-		if (socinfo == 2) adreno640_ddr_smem();
++		if (socinfo == 2 || socinfo == 3) adreno640_ddr_smem(socinfo == 3);
+ 		return;
+ 	}
+ 	if (gmu_parent)
+--- a/drivers/board/adreno640_socinfo.h
++++ b/drivers/board/adreno640_socinfo.h
+@@ -35,7 +35,7 @@
+ 	return true;
+ }
+ static void
+-adreno640_ddr_smem(void)
++adreno640_ddr_smem(bool allow_v11)
+ {
+ 	const vm_size_t length = 0x200000;
+ 	const vm_offset_t base = ml_io_map_unmappable(0x86000000, length, VM_WIMG_IO);
+@@ -47,8 +47,8 @@
+ 		const struct hakios_smem area = { (const volatile uint8_t *)base, length };
+ 		complete = adreno640_ddr_directory(&area, items);
+ 		if (complete && items[2].present && items[2].bytes >= sizeof(h)) {
+-			header = hakios_smem_peek(&area, items[2].offset, &h, sizeof(h));
+-			checked = header && adreno640_ddr_fingerprints(&area, &items[2], &h, crc);
++			header = adreno640_ddr_header(&area, &items[2], &h);
++			checked = header && adreno640_ddr_fingerprints(&area, &items[2], &h, allow_v11, crc);
+ 		}
+ 		ml_io_unmap(base, length);
+ 	}
+--- a/drivers/board/adreno640_ddr_smem.h
++++ b/drivers/board/adreno640_ddr_smem.h
+@@ -98,11 +98,28 @@
+ 	return true;
+ }
+ 
++/* Only the first two descriptors have evidence for the SM8150 v1.1
++ * variant. Bytes 12..23 and the tail after SHUB are outside this comparison. */
++enum { DDR_PREFIX_BYTES = 12 };
++static bool
++adreno640_ddr_header(const struct hakios_smem *area, const struct ddr_smem_item *item, struct ddr_aop_header *h)
++{
++	*h = (struct ddr_aop_header){ 0 };
++	if (item->bytes < sizeof(*h) || !hakios_smem_peek(area, item->offset, h, DDR_PREFIX_BYTES)) return false;
++	if (h->major == 1 && h->minor == 0)
++		return hakios_smem_peek(area, item->offset + DDR_PREFIX_BYTES, (uint8_t *)h + DDR_PREFIX_BYTES,
++		    sizeof(*h) - DDR_PREFIX_BYTES);
++	return true;
++}
++
+ static bool
+ adreno640_ddr_fingerprints(const struct hakios_smem *area, const struct ddr_smem_item *item,
+-    const struct ddr_aop_header *h, uint32_t hashes[2])
++    const struct ddr_aop_header *h, bool allow_v11, uint32_t hashes[2])
+ {
+-	if (!adreno640_ddr_layout(h, item->bytes)) return false;
++	bool observed_v11 = allow_v11 && item->bytes == 1033 && h->major == 1 && h->minor == 1 &&
++	    h->table[0].offset == 24 && h->table[0].bytes == 520 &&
++	    h->table[1].offset == 544 && h->table[1].bytes == 320;
++	if (!observed_v11 && !adreno640_ddr_layout(h, item->bytes)) return false;
+ 	for (unsigned pass = 0; pass < 2; pass++) {
+ 		for (unsigned i = 0; i < 2; i++) {
+ 			uint32_t crc;
+@@ -112,7 +129,8 @@
+ 		}
+ 	}
+ 	struct ddr_aop_header after;
+-	return hakios_smem_peek(area, item->offset, &after, sizeof(after)) && !memcmp(h, &after, sizeof(after));
++	return adreno640_ddr_header(area, item, &after) &&
++	    !memcmp(h, &after, observed_v11 ? DDR_PREFIX_BYTES : sizeof(after));
+ }
+ 
+ #endif
+--- a/workbench/adreno_driver_test.c
++++ b/workbench/adreno_driver_test.c
+@@ -324,7 +324,8 @@
+ static unsigned socinfo_reads;
+ static bool adreno640_socinfo(void) { socinfo_reads++; return socinfo_matches; }
+ static unsigned ddr_smem_reads;
+-static void adreno640_ddr_smem(void) { ddr_smem_reads++; }
++static bool ddr_smem_v11;
++static void adreno640_ddr_smem(bool v11) { ddr_smem_reads++; ddr_smem_v11 = v11; }
+ static unsigned rpm_version_reads;
+ static void adreno640_rpm_version(void) { rpm_version_reads++; }
+ #define HAKIOS_ADRENO640_FIRMWARE_H
+@@ -616,7 +617,9 @@
+ 	CHECK(ddr_smem_reads == 0, "DDR SMEM descriptor stage requires the v2 identity");
+ 	socinfo_matches = true;
+ 	a640_init("adreno_socinfo=2");
+-	CHECK(ddr_smem_reads == 1, "validated v2 reaches only the global directory probe");
++	CHECK(ddr_smem_reads == 1 && !ddr_smem_v11, "validated v2 reaches only the global directory probe");
++	a640_init("adreno_socinfo=3");
++	CHECK(ddr_smem_reads == 2 && ddr_smem_v11, "explicit v1.1 comparison stage");
+ 	CHECK(read_count == 0 && write_count == 0 && io_maps == 0 && gpu_profile == NULL, "no MMIO or rendering profile");
+ }
+ 
+--- a/workbench/smem_test.c
++++ b/workbench/smem_test.c
+@@ -479,10 +479,10 @@
+ 	CHECK(adreno640_ddr_directory(&area, items) && items[0].present && items[0].bytes == 5 &&
+ 	    !items[1].present && items[2].offset == item && items[2].bytes == 860, "only global headers from both ends");
+ 	uint32_t crc[2];
+-	CHECK(adreno640_ddr_fingerprints(&area, &items[2], &h, crc) &&
++	CHECK(adreno640_ddr_fingerprints(&area, &items[2], &h, false, crc) &&
+ 	    crc[0] == 0x7e76dc01 && crc[1] == 0x8286af16, "matches independent zlib CRCs");
+ 	h.major = 2;
+-	CHECK(!adreno640_ddr_fingerprints(&area, &items[2], &h, crc), "unknown version");
++	CHECK(!adreno640_ddr_fingerprints(&area, &items[2], &h, false, crc), "unknown version");
+ 	h.major = 1;
+ 	h.table[2].bytes = 10;
+ 	h.table[2].offset = 200;
+@@ -502,11 +502,40 @@
+ 	CHECK(!adreno640_ddr_directory(&area, items), "damaged directory cannot establish absence");
+ }
+ 
++static void
++ddr_observed_v11(void)
++{
++	as_a_boot_loader_lays_it_out();
++	uint8_t blob[1033];
++	memset(blob, 0xa5, sizeof(blob));
++	struct ddr_aop_header h = { .major = 1, .minor = 1, .table = { {520, 24}, {320, 544} } };
++	memcpy(blob, &h, 12); /* bytes 12..23 are deliberately invalid as v1.0 descriptors */
++	for (unsigned i = 0; i < 520; i++) blob[24 + i] = (uint8_t)i;
++	for (unsigned i = 0; i < 320; i++) blob[544 + i] = (uint8_t)i;
++	from_the_bottom(global_at, 604, blob, sizeof(blob), 7);
++	struct ddr_smem_item items[3];
++	CHECK(adreno640_ddr_directory(&area, items) && items[2].bytes == 1033, "exact item extent");
++	struct ddr_aop_header sampled;
++	CHECK(adreno640_ddr_header(&area, &items[2], &sampled) && !sampled.table[2].bytes, "only measured prefix of v1.1");
++	uint32_t crc[2] = { 0 };
++	CHECK(!adreno640_ddr_fingerprints(&area, &items[2], &sampled, false, crc), "older stage leaves v1.1 unsampled");
++	CHECK(adreno640_ddr_fingerprints(&area, &items[2], &sampled, true, crc) &&
++	    crc[0] == 0x7e76dc01 && crc[1] == 0x8286af16, "independent v1.1 signatures");
++	sampled.table[0].offset = 20;
++	CHECK(!adreno640_ddr_fingerprints(&area, &items[2], &sampled, true, crc), "wrong first offset");
++	sampled.table[0].offset = 24;
++	sampled.table[1].offset = 548;
++	CHECK(!adreno640_ddr_fingerprints(&area, &items[2], &sampled, true, crc), "wrong second offset");
++	sampled.table[1].offset = 544;
++	items[2].bytes--;
++	CHECK(!adreno640_ddr_fingerprints(&area, &items[2], &sampled, true, crc), "wrong extent");
++}
++
+ int
+ main(int argc, char **argv)
+ {
+ 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
+-		{ "ddr_global_inventory", ddr_global_inventory }, { "partitions_found", partitions_found }, { "past_the_256th", past_the_256th }, { "items_found", items_found }, { "an_item_of_two", an_item_of_two },
++		{ "ddr_observed_v11", ddr_observed_v11 }, { "ddr_global_inventory", ddr_global_inventory }, { "partitions_found", partitions_found }, { "past_the_256th", past_the_256th }, { "items_found", items_found }, { "an_item_of_two", an_item_of_two },
+ 		{ "smp2p_words", smp2p_words }, { "more_than_room", more_than_room },
+ 		{ "odd_cacheline", odd_cacheline }, { "not_an_area", not_an_area }, { "lies_about_itself", lies_about_itself }, { "items_lie_inside", items_lie_inside },
+ 		{ "peek_at_the_end", peek_at_the_end }, { "table_limits", table_limits }, { "items_to_the_byte", items_to_the_byte },
