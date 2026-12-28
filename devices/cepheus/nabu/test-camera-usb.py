@@ -21,9 +21,9 @@ STALL = 'FAILED (usb_write failed with status e00002ed)\nfastboot: error: Comman
 
 
 class RX2:
-    def __init__(self, kit, fault=''):
+    def __init__(self, kit, serial, fault=''):
         self.kit, self.fault = kit, fault
-        self.serial = 'TEST-DEVICE'
+        self.serial = serial
         self.gpt = (kit / 'gpt-install.bin').read_bytes()
         self.resident = bytearray()
         self.recoveries = self.runs = self.reads = self.idle_checks = 0
@@ -135,14 +135,23 @@ class TestRecovery(unittest.TestCase):
     def exercise(self, fault='', kit=None):
         self.out = self.work / (fault or (kit or self.kit).name + '-evidence')
         self.out.mkdir()
-        self.rx = RX2(kit or self.kit, fault)
+        storage = BOOT.__globals__['ufs_var']
+        if kit is None:
+            self.rx = RX2(self.kit, self.pins['MI9_SERIAL'], fault)
+            gpt = sha256(self.rx.gpt).hexdigest()
+        else:
+            serial = BOOT.__globals__['MI9_SERIAL']
+            gpt = storage.GPT_SHA256
+            self.assertTrue(serial and gpt and BOOT.__globals__['MI9_PROOF'],
+                            'Local kits need FASTBOOT_SERIAL, CEPHEUS_UFS_PROFILE and CEPHEUS_PROOF_SHA256')
+            self.rx = RX2(kit, serial, fault)
         (self.out / 'kit-manifest.json').write_bytes((self.rx.kit / 'manifest.json').read_bytes())
         argv = ['boot-ufs.py', str(self.rx.kit), '--seconds', '0', '--out', str(self.out)]
         with patch.object(sys, 'argv', argv), patch.object(sys, 'platform', 'darwin'), \
                 patch.object(subprocess, 'Popen', side_effect=AssertionError('unexpected process')), \
                 patch.object(subprocess, 'run', self.rx.call), patch.object(subprocess, 'check_output', self.rx.devices), \
                 patch.dict(BOOT.__globals__, {} if kit else self.pins), \
-                patch.object(BOOT.__globals__['ufs_var'], 'GPT_SHA256', sha256(self.rx.gpt).hexdigest()), \
+                patch.object(storage, 'GPT_SHA256', gpt), \
                 redirect_stdout(io.StringIO()):
             BOOT()
 
@@ -160,10 +169,23 @@ class TestRecovery(unittest.TestCase):
                 self.assertEqual(self.rx.recoveries, expected)
                 self.assertFalse((self.out / 'started.txt').exists())
 
+    def test_wrong_device(self):
+        self.pins['MI9_SERIAL'] = 'ANOTHER-DEVICE'
+        with self.assertRaisesRegex(SystemExit, 'different device'):
+            self.exercise()
+        self.assertEqual(self.rx.runs, 0)
+        self.assertEqual(self.rx.reads, 0)
+
     def test_scope(self):
+        self.enterContext(patch.dict(BOOT.__globals__, self.pins))
+        self.enterContext(patch.object(sys, 'platform', 'darwin'))
+        gpt = self.manifest['files']['gpt-install.bin']['sha256']
+        self.enterContext(patch.object(BOOT.__globals__['ufs_var'], 'GPT_SHA256', gpt))
         profile = BOOT.__globals__['camera_recovery_profile']
         args = type('Args', (), dict(write_var_store=False, seconds=0))
         proof = self.work / 'kit-manifest.json'
+        proof.write_bytes((self.kit / 'manifest.json').read_bytes())
+        self.assertTrue(profile(self.kit, self.work, args, 'TEST-DEVICE', self.words.split()))
         for delta in (dict(venus_stage=20), dict(storage_write={}), dict(physical_buttons=False),
                       dict(stage='camera-app'), dict(camera_app_scenario='video')):
             proof.write_text(json.dumps({**self.manifest, **delta}))
