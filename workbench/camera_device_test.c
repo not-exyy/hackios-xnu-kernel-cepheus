@@ -93,7 +93,7 @@ typedef struct {
 } mach_timebase_info_data_t;
 
 #define CF_MAGIC                0x43464f42      /* (a block, or anything else not made here, has none: never counted) */
-enum { T_STRING = 1, T_NUMBER, T_BOOLEAN, T_DICTIONARY, T_ARRAY, T_SET, T_POOL, T_PIXEL_BUFFER, T_CLOCK, T_OTHER, T_DERIVED };
+enum { T_STRING = 1, T_NUMBER, T_BOOLEAN, T_DICTIONARY, T_ARRAY, T_SET, T_POOL, T_PIXEL_BUFFER, T_CLOCK, T_OTHER, T_DERIVED, T_NULL };
 
 struct cf {
 	uint32_t        magic;
@@ -126,6 +126,8 @@ static void derived_finalize(struct cf *o);
 #define CFSTR(s)                ({ static struct cf cfstr_ = CF_CONSTANT(T_STRING, .string = (s)); (CFStringRef)&cfstr_; })
 
 static struct cf true_object = CF_CONSTANT(T_BOOLEAN, .number = 1), false_object = CF_CONSTANT(T_BOOLEAN, .number = 0);
+static struct cf null_object = CF_CONSTANT(T_NULL);
+#define kCFNull                 ((CFTypeRef)&null_object)
 #define kCFBooleanTrue          ((CFBooleanRef)&true_object)
 #define kCFBooleanFalse         ((CFBooleanRef)&false_object)
 static const int kCFTypeArrayCallBacks, kCFTypeDictionaryKeyCallBacks, kCFTypeDictionaryValueCallBacks, kCFTypeSetCallBacks;
@@ -624,11 +626,11 @@ dispatch_queue_attr_make_with_qos_class(dispatch_queue_attr_t attr, dispatch_qos
 static dispatch_queue_t dispatch_queue_create(const char *label, dispatch_queue_attr_t attr) { (void)label; (void)attr; return (dispatch_queue_t)1; }
 static void dispatch_async_f(dispatch_queue_t queue, void *context, void (*work)(void *)) { (void)queue; work(context); }
 /* the capture thread's class (user interactive, as the preview's frames need): the host's scheduler is left as it is */
-static int pthread_set_qos_class_self_np(unsigned int qos, int relative) { (void)qos; (void)relative; return 0; }
+static int test_set_qos_class(unsigned int qos, int relative) { (void)qos; (void)relative; return 0; }
 
 /* the thread's processor time, as Darwin's clock_gettime_nsec_np gives it */
 static uint64_t
-clock_gettime_nsec_np(clockid_t clock)
+test_clock_nsec(clockid_t clock)
 {
 	struct timespec ts;
 
@@ -759,7 +761,11 @@ static void *test_dlsym(void *handle, const char *name);
 #define write                           test_write
 #define close                           test_close
 #define dlsym                           test_dlsym
+#define pthread_set_qos_class_self_np   test_set_qos_class
+#define clock_gettime_nsec_np           test_clock_nsec
+#ifdef __linux__
 #define pthread_setname_np(name)        pthread_setname_np(pthread_self(), name)
+#endif
 /* (as cameracaptured's library builds it, with iOS 27's formats; Darwin's uint64_t is an unsigned long long, and the
  * file's initializers leave the fields at the end to be zero) */
 #define HAKIOS_IOS27
@@ -777,6 +783,11 @@ static void *test_dlsym(void *handle, const char *name);
 #undef write
 #undef close
 #undef dlsym
+#undef pthread_set_qos_class_self_np
+#undef clock_gettime_nsec_np
+#ifdef __linux__
+#undef pthread_setname_np
+#endif
 
 /* CoreMedia's derived objects, as the file lays out their tables */
 static OSStatus
@@ -952,6 +963,39 @@ scenario_frames(void)
 	CHECK(outstanding == 0, "nothing the files allocated is left: %ld", outstanding);
 }
 
+/* Switching from Photo to Video detaches the old handler while keeping the preview configuration. */
+static void
+scenario_handler_detach(void)
+{
+	device_make();
+	preview_configure(stream_back);
+	struct output *out = &stream_of(stream_back)->out[output_index(CFSTR("PrimaryScaler"))];
+	uint64_t generation = out->generation;
+	CFDictionaryRef config = out->config;
+	CFDictionaryRef detached = CFDictionaryCreate(NULL, (const void *[]){ CFSTR("PixelBufferHandler") },
+	    (const void *[]){ kCFNull }, 1, NULL, NULL);
+
+	CHECK(out->handler == &handler_block && config && out->enabled, "a live preview handler");
+	set_one(stream_back, "VideoOutputHandlers", "PrimaryScaler", detached);
+	CHECK(out->handler == NULL && out->generation == generation + 1, "detach invalidates the old handler");
+	CHECK(out->enabled && out->config == config, "detaching preserves the preview configuration");
+	set_one(stream_back, "VideoOutputHandlers", "PrimaryScaler", detached);
+	CHECK(out->handler == NULL && out->generation == generation + 1, "a second detach leaves the generation unchanged");
+	CFRelease(detached);
+
+	CFDictionaryRef attached = CFDictionaryCreate(NULL, (const void *[]){ CFSTR("PixelBufferHandler") },
+	    (const void *[]){ &handler_block }, 1, NULL, NULL);
+	set_one(stream_back, "VideoOutputHandlers", "PrimaryScaler", attached);
+	CFRelease(attached);
+	CHECK(out->handler == &handler_block && out->generation == generation + 2, "a new handler can be attached");
+	CHECK(stream_start(stream_back) == 0, "the preview starts again");
+	want_pictures = 2;
+	CHECK(wait_for(enough_pictures, 20000), "pictures after reattaching: %u", pictures);
+	CHECK(stream_stop(stream_back) == 0, "the preview stops");
+	device_end();
+	CHECK(outstanding == 0, "no outstanding allocations after detach: %ld", outstanding);
+}
+
 /* writes a camera tuning of the smallest kind (one light, one colour temperature: components/camera/tools/camtuning.py) */
 static void
 tuning_write(const char *path)
@@ -1099,6 +1143,7 @@ static const struct {
 	void (*run)(void);
 } scenarios[] = {
 	{ "frames", scenario_frames },
+	{ "handler_detach", scenario_handler_detach },
 	{ "restarts_leave_nothing", scenario_restarts_leave_nothing },
 	{ "fault_is_final", scenario_fault_is_final },
 	{ "floats_from_the_graph", scenario_floats_from_the_graph },
