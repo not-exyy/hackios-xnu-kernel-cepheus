@@ -653,7 +653,7 @@ bl_thread(__unused void *argument, __unused wait_result_t result)
 		 * middle of a turn is not seen as two different things in it (the change pokes the thread,
 		 * and the next turn sees it).
 		 */
-		uint32_t seen = pokes, on = power, cap = thermal_cap, lux = ambient_mlx, goal, want;
+		uint32_t seen = pokes, on = __atomic_load_n(&power, __ATOMIC_ACQUIRE), cap = thermal_cap, lux = ambient_mlx, goal, want;
 		bool by_hand = automatic == 0;
 
 		want = by_hand ? user_level : bl_auto_target(lux, auto_offset);
@@ -724,6 +724,25 @@ bl_thread(__unused void *argument, __unused wait_result_t result)
 
 /* ---- for other parts of the kernel -------------------------------------------------------------- */
 
+bool
+hakios_backlight_awake(void)
+{
+	return __atomic_load_n(&power, __ATOMIC_ACQUIRE) != 0;
+}
+
+/* A panel timing worker can sleep until the display is needed again. */
+void
+hakios_backlight_wait_on(void)
+{
+	while (!hakios_backlight_awake()) {
+		assert_wait(__DEVOLATILE(void *, &power), THREAD_UNINT);
+		if (hakios_backlight_awake()) {
+			clear_wait(current_thread(), THREAD_AWAKENED);
+		}
+		thread_block(THREAD_CONTINUE_NULL);
+	}
+}
+
 /* the display driver: is the light made in software (then it keeps a copy of the frame to darken) */
 bool
 hakios_backlight_soft(void)
@@ -775,7 +794,7 @@ static int
 sysctl_level SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg2)
-	uint32_t value = *(volatile uint32_t *)arg1;
+	uint32_t value = __atomic_load_n((volatile uint32_t *)arg1, __ATOMIC_ACQUIRE);
 	int changed = 0;
 	int error = sysctl_io_number(req, value, sizeof(value), &value, &changed);
 
@@ -799,9 +818,13 @@ sysctl_level SYSCTL_HANDLER_ARGS
 		}
 		automatic = value;
 	} else if (arg1 == &power) {
-		power = value > 2 ? 1 : value;
+		value = value > 2 ? 1 : value;
+		__atomic_store_n(&power, value, __ATOMIC_RELEASE);
+		if (value != 0) {
+			thread_wakeup(__DEVOLATILE(void *, &power));
+		}
 		if (kernel_trace) {
-			say("backlight: request power=%u\n", power);
+			say("backlight: request power=%u\n", value);
 		}
 	} else if (arg1 == &ambient_mlx) {
 		ambient_mlx = value;

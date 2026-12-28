@@ -1,3 +1,7 @@
+#include "kconfig.h"
+#if CONFIG_BT_CEPHEUS
+#include "bt_cepheus.h"
+#else
 /*
  * Qualcomm Bluetooth on a QUP GENI UART: power, the UART, H4 identification and, a level further, the controller
  * handed to Darwin (board/bt_host.c: bluetoothd's service, nodes, Skywalk channel and kernel control), H4
@@ -963,7 +967,7 @@ hakios_bt_uart_init(void)
 	}
 	const struct hakios_board *b = hakios_board();
 
-	if (!W->serial_engine || !W->wrapper || !W->supply_count || W->supply_count > 8 || !W->rf_clock ||
+	if (W->wcn3990 || !W->serial_engine || !W->wrapper || !W->supply_count || W->supply_count > 8 || !W->rf_clock ||
 	    !b->clocks.gcc || !b->pins.tlmm || !b->rpmh.rsc || !b->rpmh.cmd_db || !b->spmi.channels) {
 		hakios_say("bt-uart: incomplete bluetooth { }, clocks { }, pins { }, rpmh { } or spmi { }\n");
 		return;
@@ -972,3 +976,5 @@ hakios_bt_uart_init(void)
 		thread_deallocate(thread);
 	}
 }
+
+#endif /* CONFIG_BT_CEPHEUS */

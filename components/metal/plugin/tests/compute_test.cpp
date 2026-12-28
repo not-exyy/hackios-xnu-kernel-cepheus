@@ -429,17 +429,18 @@ TEST(a_dispatch_that_does_not_fit_is_refused_before_anything_reaches_the_gpu) {
 
 // --- the fake can fail: one class of fault at a time -------------------------------------------------------------------
 
-TEST(the_fake_refuses_a_program_preload_of_128_units) {
+TEST(the_fake_refuses_a_program_preload_one_unit_over_the_instruction_cache) {
     Rig r;
     Raw raw(r);
     using namespace a6xx;
-    uint32_t w0 = loadState6_0(0, ST6_SHADER, SS6_INDIRECT, SB6_CS_SHADER, 128);
+    uint32_t w0 = loadState6_0(0, ST6_SHADER, SS6_INDIRECT, SB6_CS_SHADER, kIsA640 ? 65 : 128);
     pm4::Stream s;
     uint32_t words[3] = {w0, uint32_t(raw.bo->gpuAddress()), uint32_t(raw.bo->gpuAddress() >> 32)};
     s.packet(CP_LOAD_STATE6_FRAG, words, 3);
     CHECK_EQ(raw.submit(s.words()), ETIMEDOUT);
     CHECK_EQ(r.fake->stats().faults, 1u);
-    CHECK(r.fake->stats().lastFault.find("128 hangs this GPU") != std::string::npos);
+    CHECK(r.fake->stats().lastFault == (kIsA640 ? "a program preload of 65 units: the instruction cache holds 64"
+                                               : "a program preload of 128 units: the instruction cache holds 127"));
 }
 
 TEST(the_fake_refuses_exec_cs_without_a_program) {
@@ -546,23 +547,33 @@ TEST(an_event_with_the_timestamp_bit_writes_a_timestamp_not_the_value) {
 }
 
 TEST(the_fake_refuses_id_registers_whose_two_copies_differ) {
+    using namespace a6xx;
     Rig r;
     auto out = buffer(r, 4096, 0);
     Encoded e(r, kernels::fill_id, kGroups16, nullptr, {Binding{out.get(), 0}});
     CHECK(e.ok);
     std::vector<uint32_t> words = e.stream.words();
-    // find the SP_CS_CNTL_0 write and change its local id register
-    bool changed = false;
-    for (size_t i = 0; i < words.size();) {
-        pm4::Header h = pm4::decode(words[i]);
-        if (h.kind == pm4::Header::kRegisters && h.reg == a6xx::REG_A6XX_SP_CS_CNTL_0) {
-            words[i + 1] ^= a6xx::A6XX_SP_CS_CNTL_0_LOCALIDREGID(0x4);
-            changed = true;
-        }
-        i += 1 + h.count;
-    }
-    CHECK(changed);
+    // fd6_compute.cc writes the IDs in HLSQ and duplicates them in SP only on has_lpac.
+    const size_t hlsq0 = e.findReg(REG_A6XX_HLSQ_CS_CNTL_0);
+    const size_t hlsq1 = e.findReg(REG_A6XX_HLSQ_CS_CNTL_1);
+    const size_t sp0 = e.findReg(REG_A6XX_SP_CS_CNTL_0);
+    CHECK(hlsq0 != size_t(-1) && hlsq1 != size_t(-1));
+    if (hlsq0 == size_t(-1) || hlsq1 == size_t(-1)) return;
+    CHECK_EQ(words[hlsq0], 0x00fcfcc0u);  // fill_id uses r48.x for group ID and r0.x for local ID
+    CHECK_EQ(words[hlsq1], 0xfcu);        // THREAD64, no linear local ID
     Raw raw(r);
+    if (kIsA640) {
+        CHECK_EQ(sp0, size_t(-1));
+        // Thread size is still duplicated in SP_CS_CTRL_REG0 on this chip.
+        words[hlsq1] ^= A6XX_HLSQ_CS_CNTL_1_THREADSIZE(THREAD128);
+        CHECK_EQ(raw.submit(words), ETIMEDOUT);
+        CHECK(r.fake->stats().lastFault.find("disagree about the thread size") != std::string::npos);
+        return;
+    }
+    CHECK(sp0 != size_t(-1));
+    if (sp0 == size_t(-1)) return;
+    CHECK_EQ(words[sp0], words[hlsq0]);
+    words[sp0] ^= A6XX_SP_CS_CNTL_0_LOCALIDREGID(0x4);
     CHECK_EQ(raw.submit(words), ETIMEDOUT);
     CHECK(r.fake->stats().lastFault.find("copies of the id registers") != std::string::npos);
 }
@@ -1286,7 +1297,7 @@ TEST(a_dispatch_loads_the_ubo_descriptors_an_ldc_reads_through) {
 
 // A kernel longer than the instruction cache gets Mesa's workaround for the A6xx fetch that bounds-checks against the
 // other context's SP_FS_INSTRLEN (fd6_compute.cc, tu_dispatch): SP_FS_INSTRLEN = its own length and a LABEL event before
-// CP_EXEC_CS, another LABEL after it. One that fits gets none of it, nor does one preloaded whole. On the phone, without
+// CP_EXEC_CS, another LABEL after it. A kernel preloaded in full gets none of it. On the phone, without
 // it, a 134-unit kernel wrote every word wrong and a 492-unit one hung (probe 5d2); with it both are exact.
 TEST(a_kernel_longer_than_the_instruction_cache_gets_the_instrlen_workaround) {
     Rig r;
@@ -1294,30 +1305,38 @@ TEST(a_kernel_longer_than_the_instruction_cache_gets_the_instrlen_workaround) {
     auto c = buffer(r, 64, 0);
     const uint32_t local[3] = {64, 1, 1};
     const Bindings b{{Binding{out.get(), 0}, Binding{c.get(), 0}}, {}, {}, {}};
-    auto labels = [](const Encoded& e, size_t* before, size_t* after) {
+    const uint32_t cache = a6xx::kIsA640 ? 64 : 127;
+    auto checkPreload = [](const Encoded& e, uint32_t length, uint32_t preload) {
+        using namespace a6xx;
+        CHECK(e.ok);
         const auto& w = e.stream.words();
-        const size_t exec = e.find(a6xx::CP_EXEC_CS);
-        *before = *after = 0;
+        const size_t load = e.findLoad(ST6_SHADER, SB6_CS_SHADER);
+        const size_t exec = e.find(CP_EXEC_CS);
+        CHECK(load < exec && exec < w.size());
+        if (load < w.size()) CHECK_EQ((w[load + 1] & CP_LOAD_STATE6_0_NUM_UNIT__MASK) >> CP_LOAD_STATE6_0_NUM_UNIT__SHIFT, preload);
+        const size_t fs = e.findReg(REG_A6XX_SP_FS_INSTRLEN);
+        const bool partial = preload < length;
+        CHECK_EQ(fs != size_t(-1), partial);
+        if (fs != size_t(-1)) {
+            CHECK_EQ(w[fs], length);
+            CHECK(fs < exec);
+        }
+        unsigned before = 0, after = 0;
         for (size_t i = 0; i < w.size();) {
             pm4::Header h = pm4::decode(w[i]);
-            if (h.kind == pm4::Header::kCommand && h.opcode == a6xx::CP_EVENT_WRITE && h.count >= 1 && (w[i + 1] & 0x7f) == a6xx::LABEL) {
-                (i < exec ? *before : *after) += 1;
+            if (h.kind == pm4::Header::kCommand && h.opcode == CP_EVENT_WRITE && h.count >= 1 && (w[i + 1] & 0x7f) == LABEL) {
+                CHECK(fs < i);
+                (i < exec ? before : after) += 1;
             }
             i += 1 + h.count;
         }
+        CHECK_EQ(before, partial ? 1u : 0u);
+        CHECK_EQ(after, partial ? 1u : 0u);
     };
     {
         Encoded e(r, kernels::long_chain_air, kGroups16, local, b);
-        CHECK(e.ok);
-        size_t fs = e.findReg(a6xx::REG_A6XX_SP_FS_INSTRLEN);
-        CHECK(fs != size_t(-1));
-        if (fs != size_t(-1)) CHECK_EQ(e.stream.words()[fs], kernels::long_chain_air.instrlen);
-        CHECK(fs < e.find(a6xx::CP_EXEC_CS));
-        size_t before = 0, after = 0;
-        labels(e, &before, &after);
-        CHECK_EQ(before, size_t(1));
-        CHECK_EQ(after, size_t(1));
-        // and it still runs on the fake, its preload capped at 127
+        checkPreload(e, kernels::long_chain_air.instrlen, cache);
+        // The fake also accepts a dispatch with the preload capped at the cache size.
         auto cb = r.queue->commandBuffer();
         CHECK(cb->dispatch(kernels::long_chain_air, kGroups16, local, {Binding{out.get(), 0}, Binding{c.get(), 0}}));
         cb->commit();
@@ -1325,18 +1344,20 @@ TEST(a_kernel_longer_than_the_instruction_cache_gets_the_instrlen_workaround) {
         CHECK(cb->status() == CommandBuffer::kCompleted);
     }
     {
+        // The 96-unit fixture fits on A635 only.
         Encoded e(r, kernels::chain160_air, kGroups16, local, b);
-        CHECK(e.ok);
-        CHECK(e.findReg(a6xx::REG_A6XX_SP_FS_INSTRLEN) == size_t(-1));
-        size_t before = 0, after = 0;
-        labels(e, &before, &after);
-        CHECK_EQ(before + after, size_t(0));
-        // the same kernel with its preload cut below its length is fetched past the preload, and gets it
+        checkPreload(e, 96, a6xx::kIsA640 ? 64 : 96);
+    }
+    {
+        // Vary only the declared length for these packet checks. No instructions are executed.
+        Kernel k = kernels::long_chain_air;
+        k.instrlen = cache;
+        checkPreload(Encoded(r, k, kGroups16, local, b), cache, cache);
         compute::Options cut;
-        cut.preloadCap = 64;
-        Encoded f(r, kernels::chain160_air, kGroups16, local, b, cut);
-        CHECK(f.ok);
-        CHECK(f.findReg(a6xx::REG_A6XX_SP_FS_INSTRLEN) != size_t(-1));
+        cut.preloadCap = cache - 1;
+        checkPreload(Encoded(r, k, kGroups16, local, b, cut), cache, cache - 1);
+        k.instrlen = cache + 1;
+        checkPreload(Encoded(r, k, kGroups16, local, b), cache + 1, cache);
     }
 }
 

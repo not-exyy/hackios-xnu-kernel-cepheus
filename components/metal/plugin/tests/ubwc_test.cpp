@@ -37,6 +37,12 @@ struct Rig {
         std::string why;
         queue = CommandQueue::make(*gpu, &why);
     }
+    // Let each draw's Options::gmem select the path, including on the sysmem-default A640.
+    std::shared_ptr<CommandBuffer> gmemCommandBuffer() {
+        auto cb = queue->commandBuffer();
+        cb->setGmem(true);
+        return cb;
+    }
     FakeGpu* fake;
     std::unique_ptr<Gpu> gpu;
     std::shared_ptr<CommandQueue> queue;
@@ -174,7 +180,7 @@ TEST(a_gmem_pass_loads_and_stores_a_compressed_attachment) {
                 render::Options o;
                 o.gmemLoad = loads != 0;
                 o.gmemBinning = binned;
-                auto cb = r.queue->commandBuffer();
+                auto cb = r.gmemCommandBuffer();
                 CHECK(cb->blit(*a, 0, whole(*a), *c, 0, whole(*c), false));
                 CHECK(cb->draw(flatProgram(), pass, wholeDraw(3, w, h), Bindings{}, Bindings{}, o));
                 CHECK(cb->draw(flatProgram(), pass, wholeDraw(3, w, h), Bindings{}, Bindings{}, o));
@@ -222,7 +228,7 @@ TEST(a_clear_of_a_compressed_target_comes_out_as_a_linear_ones) {
                 o.gmem = gm != 0;
                 Draw d = wholeDraw(3, 100, 37);
                 d.viewport = Viewport{40, 10, 30, 12, 0, 1};
-                auto cb = r.queue->commandBuffer();
+                auto cb = r.gmemCommandBuffer();
                 CHECK(cb->draw(flatProgram(), pass, d, Bindings{}, Bindings{}, o));
                 CHECK(cb->blit(*t, 0, whole(*t), *b, 0, whole(*b), false));
                 CHECK(run(*cb));
@@ -269,7 +275,7 @@ TEST(a_compressed_target_is_drawn_into_sampled_and_fetched) {
                 // would open a pass of its own)
                 RenderPass loads = pass;
                 loads.load = LoadAction::kLoad;
-                auto cb = r.queue->commandBuffer();
+                auto cb = r.gmemCommandBuffer();
                 CHECK(cb->draw(flatProgram(), pass, wholeDraw(3, 128, 96), Bindings{}, Bindings{}, o));
                 CHECK(cb->draw(flatProgram(), loads, wholeDraw(3, 128, 96), Bindings{}, Bindings{}, o));
                 CHECK(run(*cb));
@@ -298,7 +304,7 @@ TEST(a_compressed_target_is_drawn_into_sampled_and_fetched) {
                 RenderPass again;
                 again.color0 = c.get();
                 const uint32_t samples = r.fake->stats().ubwcSamples;
-                auto cb = r.queue->commandBuffer();
+                auto cb = r.gmemCommandBuffer();
                 CHECK(cb->draw(fbProgram(), again, wholeDraw(6, 128, 96), Bindings{}, Bindings{}, o));
                 CHECK(cb->draw(fbProgram(), again, wholeDraw(6, 128, 96), Bindings{}, Bindings{}, o));
                 CHECK(run(*cb));
@@ -339,7 +345,7 @@ TEST(a_pass_draws_into_a_linear_and_a_compressed_attachment_together) {
             pass.more[0].load = LoadAction::kLoad;
             render::Options o;
             o.gmem = gm != 0;
-            auto cb = r.queue->commandBuffer();
+            auto cb = r.gmemCommandBuffer();
             CHECK(cb->blit(*a, 0, whole(*a), *c, 0, whole(*c), false));
             CHECK(cb->draw(mrt, pass, wholeDraw(3, 320, 200), Bindings{}, Bindings{}, o));
             CHECK(cb->draw(mrt, pass, wholeDraw(3, 320, 200), Bindings{}, Bindings{}, o));

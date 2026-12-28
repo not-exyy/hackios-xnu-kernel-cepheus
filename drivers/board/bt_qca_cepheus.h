@@ -1,0 +1,216 @@
+/* SPDX-License-Identifier: APSL-2.0
+ * Adapted 2026-12-24 for cepheus from hxfuxyy/iPadOS-nabu d625f98, drivers/board/bt_qca.h.
+ */
+/*
+ * Bluetooth: the firmware a Qualcomm controller gets before use, its ROM patch ("rampatch") and NVM
+ * configuration, from the phone's Android files (vendor/firmware: msbtfw*.mbn or .tlv, msnv*.bin),
+ * and the commands that carry them. Pure code: board/bt_uart.c sends the result and returns the
+ * answers, and workbench/bt_qca_test.c runs it on a host.
+ *
+ * Protocol as Linux's drivers/bluetooth/btqca.c speaks it (written from its behaviour, not its
+ * code):
+ *
+ * - TLV file: one header word, type in the low byte (1 patch, 2 NVM), length of the rest in the
+ * upper three; a patch header also gives the download mode, i.e. which answers the controller omits
+ * during the download;
+ *
+ * - ELF file (.mbn, newer chips' patch): sent as is, every segment answered;
+ *
+ * - both go in segments of at most 243 bytes, each vendor command 0xfc00 with sub-command 0x1e (TLV
+ * request), the length and the data. Each is answered by vendor event 0xff with that response type
+ * and status 0, or a Command Complete of 0xfc00 with status 0, unless the download mode omits it;
+ * the last segment is always answered.
+ *
+ * Hastings answers GETVER and segments with Command Complete and the EDL sub-command. Its NVM
+ * transport fields are set for 115200 baud polled UART before download.
+ */
+#ifndef BOARD_BT_QCA_H
+#define BOARD_BT_QCA_H
+
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+
+#define BT_QCA_SEGMENT          243u
+#define BT_QCA_TLV_RESPONSE     0x04
+#define BT_QCA_TLV_REQUEST      0x1e
+#define BT_QCA_OPCODE           0xfc00u
+#define BT_QCA_COMMAND_MOST     (4 + 2 + BT_QCA_SEGMENT)
+
+enum bt_qca_kind {
+	BT_QCA_NOT_ONE = 0,
+	BT_QCA_PATCH,
+	BT_QCA_NVM,
+	BT_QCA_ELF,
+};
+
+/* Which answers the controller leaves out while a patch's segments come (a TLV patch's download mode) */
+#define BT_QCA_ANSWERS_ALL      0
+#define BT_QCA_NO_VENDOR_EVENT  1
+#define BT_QCA_NO_COMPLETE      2
+#define BT_QCA_NO_EITHER        3
+
+struct bt_qca_file {
+	enum bt_qca_kind kind;
+	uint8_t mode;
+	uint16_t product, rom_build, patch_version;
+};
+
+static inline uint32_t
+bt_qca_le32(const uint8_t *p)
+{
+	return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
+/*
+ * What DATA, SIZE bytes long, is: a TLV patch or configuration whose header's length is what follows it, or an ELF file
+ * of at least its identification. A TLV patch's header (after the word: total size, data length, format version,
+ * signature, download mode, reserved, product, ROM build, patch version) is read for the download mode and the
+ * versions, which are said in the log.
+ */
+static inline struct bt_qca_file
+bt_qca_identify(const uint8_t *data, uint32_t size)
+{
+	struct bt_qca_file f = { BT_QCA_NOT_ONE, BT_QCA_ANSWERS_ALL, 0, 0, 0 };
+	uint32_t word, length;
+
+	if (data == NULL) {
+		return f;
+	}
+	if (size >= 16 && data[0] == 0x7f && data[1] == 'E' && data[2] == 'L' && data[3] == 'F') {
+		f.kind = BT_QCA_ELF;
+		return f;
+	}
+	if (size < 4) {
+		return f;
+	}
+	word = bt_qca_le32(data);
+	length = word >> 8;
+	if (length == 0 || length > size - 4) {
+		return f;
+	}
+	switch (word & 0xff) {
+	case 1:
+		if (length < 22) {
+			return f;
+		}
+		f.kind = BT_QCA_PATCH;
+		f.mode = data[4 + 10] <= BT_QCA_NO_EITHER ? data[4 + 10] : BT_QCA_ANSWERS_ALL;
+		f.product = (uint16_t)(data[4 + 12] | data[4 + 13] << 8);
+		f.rom_build = (uint16_t)(data[4 + 14] | data[4 + 15] << 8);
+		f.patch_version = (uint16_t)(data[4 + 16] | data[4 + 17] << 8);
+		return f;
+	case 2:
+	case 4:
+		f.kind = BT_QCA_NVM;
+		return f;
+	default:
+		return f;
+	}
+}
+
+/* Offsets of the NVM transport settings. Each tag has a 12-byte header. */
+struct bt_qca_nvm {
+	uint32_t address, baud, sleep, hci;
+};
+
+static inline bool
+bt_qca_nvm_offsets(const uint8_t *data, uint32_t size, struct bt_qca_nvm *nvm)
+{
+	if (size < 4 || (data[0] != 2 && data[0] != 4)) {
+		return false;
+	}
+	uint32_t start = data[0] == 4 ? 4 : 0;
+	uint32_t end = 4 + (bt_qca_le32(data) >> 8);
+
+	*nvm = (struct bt_qca_nvm){ 0 };
+	if (end > size || end - start < 4 || data[start] != 2) {
+		return false;
+	}
+	uint32_t length = bt_qca_le32(data + start) >> 8;
+	start += 4;
+	if (length > end - start) {
+		return false;
+	}
+	end = start + length;
+	for (uint32_t at = start; at < end;) {
+		if (end - at < 12) {
+			return false;
+		}
+		unsigned tag = data[at] | (unsigned)data[at + 1] << 8;
+		unsigned len = data[at + 2] | (unsigned)data[at + 3] << 8;
+
+		at += 12;
+		if (len > end - at || (tag == 2 && len != 6) ||
+		    (tag == 17 && len < (start == 4 ? 2u : 3u)) || (tag == 27 && len < (start == 4 ? 2u : 1u))) {
+			return false;
+		}
+		switch (tag) {
+		case 2: nvm->address = at; break;
+		case 17: nvm->hci = at; nvm->baud = at + 1; break;
+		case 27: nvm->sleep = at; break;
+		}
+		at += len;
+	}
+	return true;
+}
+
+/* How many segments a file of SIZE bytes goes in */
+static inline uint32_t
+bt_qca_segments(uint32_t size)
+{
+	return (size + BT_QCA_SEGMENT - 1) / BT_QCA_SEGMENT;
+}
+
+/*
+ * The H4 command that carries segment NUMBER of DATA (SIZE bytes), into COMMAND (ROOM bytes): its length, 0 when there
+ * is no such segment or no room for it.
+ */
+static inline unsigned
+bt_qca_segment(uint8_t *command, unsigned room, const uint8_t *data, uint32_t size, uint32_t number)
+{
+	uint32_t at = number * BT_QCA_SEGMENT, length;
+
+	if (number >= bt_qca_segments(size)) {
+		return 0;
+	}
+	length = size - at < BT_QCA_SEGMENT ? size - at : BT_QCA_SEGMENT;
+	if (room < 6 + length) {
+		return 0;
+	}
+	command[0] = 1;
+	command[1] = (uint8_t)BT_QCA_OPCODE;
+	command[2] = (uint8_t)(BT_QCA_OPCODE >> 8);
+	command[3] = (uint8_t)(2 + length);
+	command[4] = BT_QCA_TLV_REQUEST;
+	command[5] = (uint8_t)length;
+	memcpy(command + 6, data + at, length);
+	return 6 + length;
+}
+
+/* Is segment NUMBER of a file of SIZE bytes answered, in MODE? (the last always is) */
+static inline bool
+bt_qca_answered(uint8_t mode, uint32_t size, uint32_t number)
+{
+	return mode == BT_QCA_ANSWERS_ALL || mode == BT_QCA_NO_COMPLETE || number + 1 >= bt_qca_segments(size);
+}
+
+/*
+ * What the controller's EVENT (an H4 packet of N bytes) says of a segment: 1 taken, -1 refused (its status), 0 not an
+ * answer to a segment at all (another event, which the caller passes over).
+ */
+static inline int
+bt_qca_segment_answer(const uint8_t *event, unsigned n)
+{
+	if (n >= 6 && event[0] == 4 && event[1] == 0xff && event[2] >= 3 && event[3] == 0x00 &&
+	    (event[4] == BT_QCA_TLV_RESPONSE || event[4] == BT_QCA_TLV_REQUEST)) {
+		return event[5] == 0 ? 1 : -1;
+	}
+	if (n >= 7 && event[0] == 4 && event[1] == 0x0e && event[2] >= 4 && event[4] == (uint8_t)BT_QCA_OPCODE &&
+	    event[5] == (uint8_t)(BT_QCA_OPCODE >> 8)) {
+		return event[6] == 0 ? 1 : -1;
+	}
+	return 0;
+}
+
+#endif

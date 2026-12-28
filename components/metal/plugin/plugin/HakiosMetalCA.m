@@ -2018,7 +2018,7 @@ HM_REFUSES_OUT_LOUD
 	 * colours, opacities, sizes, which change every frame of an animation -- are read by the specialised program as by
 	 * the uber shader, and a specialisation is one for each content of the bytes that choose */
 	uint8_t _specFold[256];
-	BOOL _specFoldKnown, _specFoldAsked;
+	BOOL _specFoldKnown, _specFoldAsked, _specGlass;
 	/* the specialisations compiled so far, and the time they took together (hakiosProgramFor:: cheap ones are compiled in
 	 * the draw that first needs them) */
 	unsigned _specCompiled;
@@ -2163,6 +2163,7 @@ HM_REFUSES_OUT_LOUD
 	HakiosMetalTexture *_vsTextures[HM_MAX_TEXTURES];         /* the vertex stage's, the same way */
 	HakiosMetalSamplerState *_vsSamplers[HM_MAX_SAMPLERS];
 	unsigned _vsHighestTexture, _vsHighestSampler;
+	BOOL _vsTexDirty;                           /* each encoder resets the command buffer's vertex bindings */
 	NSMutableArray *_scratch;                   /* the buffers -setVertexBytes:/-setFragmentBytes: made */
 	MTLWinding _frontFacingWinding;             /* -setFrontFacingWinding:'s, also in _pass.winding for the draws */
 	char _refused[160];                         /* a binding or state this encoder could not take: the next draw is failed by it */
@@ -3005,8 +3006,11 @@ hm_m2v_missing(const char *class, const char *selector)
  * widgets' pictures are let go of, and as the application closes they are drawn again -- on the processor that took
  * the whole of the close animation, the widgets' text missing until the home screen stood still (30.11, every close).
  * With the device the text is there from the first frames (with the static groups off: -[HakiosMetalCommandBuffer initWithHakiosQueue:]).
+ *
+ * And faceunlockd, Face ID's engine (components/faceid/faceunlockd.m): Vision's CoreImage wants a Metal device for
+ * the face rectangles and the faceprint; without one the lock screen's face unlock and Settings' enrolment have none.
  */
-#define HM_SHOWN        "iconservicesagent,Weather,Maps,PosterBoard,AegirPoster,MercuryPosterExtension,WidgetRenderer_Default"
+#define HM_SHOWN        "iconservicesagent,Weather,Maps,PosterBoard,AegirPoster,MercuryPosterExtension,WidgetRenderer_Default,faceunlockd"
 
 /* whether this process is the window server, the client the CoreAnimation-only parts of this plug-in were made for */
 static bool
@@ -3022,46 +3026,76 @@ hm_window_server(void)
 	return is != 0;
 }
 
-/* whether the process NAME is shown the device: the window server, HM_SHOWN, boot-arg metal_procs=NAME,NAME, or
- * every process with metal_all=1 */
+/* Match a complete boot argument so another option cannot enable a client by substring. */
+static const char *
+hm_client_option(const char *args, const char *key)
+{
+	const size_t length = strlen(key);
+	while (*args != 0) {
+		args += strspn(args, " \t");
+		const size_t size = strcspn(args, " \t");
+		if (size > length && args[length] == '=' && strncmp(args, key, length) == 0) {
+			return args + length + 1;
+		}
+		args += size;
+	}
+	return NULL;
+}
+
+/* A comma-separated argument ends at whitespace. Process names must match exactly. */
+static bool
+hm_listed(const char *list, const char *name)
+{
+	const size_t length = strlen(name);
+	while (list != NULL && *list != 0 && *list != ' ' && *list != '\t') {
+		const size_t word = strcspn(list, ", \t");
+		if (word == length && strncmp(list, name, length) == 0) return true;
+		list += word;
+		if (*list == ',') list++;
+	}
+	return false;
+}
+
+static bool
+hm_client_flag(const char *args, const char *key)
+{
+	const char *v = hm_client_option(args, key);
+	return v != NULL && v[0] == '1' && (v[1] == 0 || v[1] == ' ' || v[1] == '\t');
+}
+
+/* Keep 24B156's proven client set. Installed apps opt in with metal_apps=1.
+ * Explicit exclusions win for every client except the window server. */
+static bool
+hm_client_allowed(const char *name, const char *args, const char *path)
+{
+	if (name == NULL || *name == 0) return false;
+	if (strcmp(name, "backboardd") == 0) return true;
+	if ((strcmp(name, "iconservicesagent") == 0 && hm_client_flag(args, "metal_icon_cpu")) ||
+	    hm_listed(hm_client_option(args, "metal_not"), name) ||
+	    hm_listed(hm_client_option(args, "arcturus_not"), name)) {
+		return false;
+	}
+	if (hm_listed(HM_SHOWN, name) || hm_client_flag(args, "metal_all") || hm_client_flag(args, "arcturus_all") ||
+	    hm_listed(hm_client_option(args, "metal_procs"), name) ||
+	    hm_listed(hm_client_option(args, "arcturus_procs"), name)) {
+		return true;
+	}
+	return (hm_client_flag(args, "metal_apps") || hm_client_flag(args, "arcturus_apps")) &&
+	    path != NULL && strstr(path, "/containers/Bundle/Application/") != NULL &&
+	    strstr(path, ".app/") != NULL && strstr(path, ".appex/") == NULL;
+}
+
 static bool
 hm_shown(const char *name)
 {
-	char args[1024] = "", list[512];
+	char args[1024] = "", path[1024];
 	size_t size = sizeof(args) - 1;
-	const char *at;
+	uint32_t pathSize = sizeof(path);
 
-	if (name == NULL) {
-		return false;
-	}
-	if (strcmp(name, "backboardd") == 0) {
-		return true;
-	}
 	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) {
 		args[0] = 0;
 	}
-	/* Isolate icon generation while keeping the window server on Metal. */
-	if (strcmp(name, "iconservicesagent") == 0 && strstr(args, "metal_icon_cpu=1") != NULL) {
-		return false;
-	}
-	if (strstr(args, "metal_all=1") != NULL) {
-		return true;
-	}
-	snprintf(list, sizeof(list), "%s", HM_SHOWN);
-	if ((at = strstr(args, "metal_procs=")) != NULL) {
-		size_t used = strlen(list);
-
-		snprintf(list + used, sizeof(list) - used, ",%.*s", (int)strcspn(at + 12, " "), at + 12);
-	}
-	for (char *word = list, *next; word != NULL; word = next) {
-		if ((next = strchr(word, ',')) != NULL) {
-			*next++ = 0;
-		}
-		if (*word != 0 && strcmp(word, name) == 0) {
-			return true;
-		}
-	}
-	return false;
+	return hm_client_allowed(name, args, _NSGetExecutablePath(path, &pathSize) == 0 ? path : NULL);
 }
 
 static bool
@@ -3136,8 +3170,8 @@ hm_shared_cache_parent(const char *dir)
 		const char *name = getprogname();
 
 		if (!hm_shown(name)) {
-			HM_ONCE("%s is not shown the device: the window server is%s%s (metal_all=1: every process; "
-			    "metal_procs=NAME,NAME: those too)\n", name ? name : "?", HM_SHOWN[0] ? ", and " : "", HM_SHOWN);
+			HM_ONCE("Metal disabled for %s by client selection (metal_procs, metal_apps, metal_all, metal_not)\n",
+			    name ? name : "?");
 			return nil;     /* (not released: before -init, _MTLDevice's -dealloc reads what -init never set) */
 		}
 	}
@@ -4860,7 +4894,10 @@ hm_compress_ok(void)
  * the whole screen at 1-2.6 ms with 1 to 12 draws: some 18 MB a blended full-screen draw at ~14 GB/s, at the memory's
  * ceiling, and the same in GMEM. Compression is what moves fewer bytes. Private storage, because this processor never
  * reads such a texture (Metal forbids -getBytes: and -replaceRegion: on one; the core refuses both on a compressed render
- * target by name). Off until it is measured on the phone; metal_noubwc still turns every compressed texture off.
+ * target by name). Off: measured on the phone (05.12, logs/124423-run.log against logs/111626-run.log) it made two of
+ * backboardd's render targets compressed in a whole run, a 258x258 and an 828x1792 -- the 832x1792, 832x1856 and 448x960
+ * ones stayed linear, why not yet known -- and the passes into that 828x1792 (3 attachments, 13 to 56
+ * tiles) took 2.8 ms at the median against 1.7, no frame more. metal_noubwc still turns every compressed texture off.
  */
 static BOOL
 hm_compress_rt_ok(void)
@@ -5152,6 +5189,13 @@ hm_memoryless_give(hakios_metal_texture *t, unsigned type, unsigned format, unsi
 			hm_print("timeline: a compressed texture of %lux%lu, format %lu, usage %#lx: %s\n", (unsigned long)[descriptor width],
 				 (unsigned long)[descriptor height], (unsigned long)[descriptor pixelFormat], (unsigned long)usage,
 				 texture != NULL ? "made" : hakios_metal_error());
+		}
+		/* (a render target made compressed, metal_ubwc_rt=1: the first 6 said, with metal_fps) */
+		static unsigned rtSaid;
+		if (texture != NULL && (usage & MTLTextureUsageRenderTarget) != 0 && hm_fps_on() && rtSaid < 6) {
+			rtSaid++;
+			hm_print("a compressed render target of %lux%lu, format %lu\n", (unsigned long)[descriptor width], (unsigned long)[descriptor height],
+				 (unsigned long)[descriptor pixelFormat]);
 		}
 		/* (a layout the core does not give -- a build without Mesa's, a size it has none for -- is a linear texture, as
 		 * before compression: the same pixels, more bytes) */
@@ -6904,56 +6948,60 @@ struct hm_canary {
 static unsigned
 hm_statics_exclude(void)
 {
-	static double lastLook = -1;
+	static uint32_t polls;
 	static int v = 0;
 
-	if (hm_now() - lastLook >= 0.5) {
+	if ((__atomic_fetch_add(&polls, 1, __ATOMIC_RELAXED) & 127u) == 0) {
 		FILE *f = fopen("/private/var/tmp/hakios-metal-statics-exclude", "r");
 		int n = 0;
-		lastLook = hm_now();
 		if (f != NULL) {
 			if (fscanf(f, "%d", &n) != 1) n = 0;
 			fclose(f);
 		}
-		if (n != v) hm_print("statics: blocks %d kept out of the static groups\n", n);
-		v = n;
+		if (__atomic_exchange_n(&v, n, __ATOMIC_RELAXED) != n) {
+			hm_print("statics: blocks %d kept out of the static groups\n", n);
+		}
 	}
-	return (unsigned)v;
+	return (unsigned)__atomic_load_n(&v, __ATOMIC_RELAXED);
 }
 
 /* /private/var/tmp/hakios-metal-statics: the static groups on (off by default: -[HakiosMetalCommandBuffer initWithHakiosQueue:]) */
 static BOOL
 hm_statics_on(void)
 {
-	static double lastLook = -1;
+	static uint32_t polls;
 	static BOOL file;
 
-	if (hm_now() - lastLook >= 1.0) {
-		lastLook = hm_now();
-		file = access("/private/var/tmp/hakios-metal-statics", F_OK) == 0;
+	if ((__atomic_fetch_add(&polls, 1, __ATOMIC_RELAXED) & 127u) == 0) {
+		__atomic_store_n(&file, access("/private/var/tmp/hakios-metal-statics", F_OK) == 0, __ATOMIC_RELAXED);
 	}
-	return file;
+	return __atomic_load_n(&file, __ATOMIC_RELAXED);
+}
+
+static BOOL
+hm_touch_lat_on(void)
+{
+	static dispatch_once_t once;
+	static BOOL enabled;
+
+	dispatch_once(&once, ^{ enabled = hm_boot_arg_set("touch_lat=1"); });
+	return enabled;
 }
 
 static BOOL
 hm_canary_on(void)
 {
-	static int boot = -1;
-	static double lastLook = -1;
+	static dispatch_once_t once;
+	static BOOL boot;
+	static uint32_t polls;
 	static BOOL file;
 
-	if (boot < 0) {
-		char args[1024] = "";
-		size_t size = sizeof(args) - 1;
-
-		boot = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "metal_canary=1") != NULL;
-	}
+	dispatch_once(&once, ^{ boot = hm_boot_arg_set("metal_canary=1"); });
 	if (boot) return YES;
-	if (hm_now() - lastLook >= 1.0) {
-		lastLook = hm_now();
-		file = access("/private/var/tmp/hakios-metal-canary", F_OK) == 0;
+	if ((__atomic_fetch_add(&polls, 1, __ATOMIC_RELAXED) & 2047u) == 0) {
+		__atomic_store_n(&file, access("/private/var/tmp/hakios-metal-canary", F_OK) == 0, __ATOMIC_RELAXED);
 	}
-	return file;
+	return __atomic_load_n(&file, __ATOMIC_RELAXED);
 }
 
 static uint64_t
@@ -6986,20 +7034,19 @@ static unsigned hm_reuse_checked, hm_reuse_racing;
 static unsigned
 hm_depth_limit(void)
 {
-	static double lastLook = -1;
+	static uint32_t polls;
 	static unsigned k;
 
-	if (hm_now() - lastLook >= 1.0) {
-		lastLook = hm_now();
+	if ((__atomic_fetch_add(&polls, 1, __ATOMIC_RELAXED) & 127u) == 0) {
 		FILE *f = fopen("/private/var/tmp/hakios-metal-depth", "r");
 		unsigned v = 0;
 		if (f != NULL) {
 			if (fscanf(f, "%u", &v) != 1) v = 0;
 			fclose(f);
 		}
-		k = v > 8 ? 8 : v;
+		__atomic_store_n(&k, v > 8 ? 8 : v, __ATOMIC_RELAXED);
 	}
-	return k;
+	return __atomic_load_n(&k, __ATOMIC_RELAXED);
 }
 
 static pthread_mutex_t hm_depth_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -7013,14 +7060,13 @@ static double hm_depth_waited;
 static BOOL
 hm_sched_old(void)
 {
-	static double lastLook = -1;
+	static uint32_t polls;
 	static BOOL file;
 
-	if (hm_now() - lastLook >= 1.0) {
-		lastLook = hm_now();
-		file = access("/private/var/tmp/hakios-sched-old", F_OK) == 0;
+	if ((__atomic_fetch_add(&polls, 1, __ATOMIC_RELAXED) & 127u) == 0) {
+		__atomic_store_n(&file, access("/private/var/tmp/hakios-sched-old", F_OK) == 0, __ATOMIC_RELAXED);
 	}
-	return file;
+	return __atomic_load_n(&file, __ATOMIC_RELAXED);
 }
 static uint64_t hm_commit_seq, hm_completed_max_seq;    /* (metal_canary) commits numbered; the highest whose completion has come */
 static unsigned hm_completed_out_of_order;              /* completions that came after a later commit's */
@@ -7139,7 +7185,9 @@ HM_REFUSES_OUT_LOUD
 	}
 	_queue = [queue retain];
 	_cb = hakios_metal_cb_new([queue hakiosQueue]);
-	_createdAt = hm_now();
+	if (hm_fps_on() || hm_timeline_on() || hm_touch_lat_on()) {
+		_createdAt = hm_now();
+	}
 	if (_cb != NULL) {
 		hakios_metal_cb_skip_refused(_cb, !hm_strict());
 		hakios_metal_cb_set_profile(_cb, hm_fps_on());
@@ -7856,25 +7904,25 @@ hm_gmem_off(void)
 			}
 		}
 	}
-	/* (and /private/var/tmp/hakios-gmem-off, when it is there, a number: in its place from then on, looked at every
-	 * half second -- a bisect's variants one after another in one boot, said by a script on the phone) */
+	/* (and /private/var/tmp/hakios-gmem-off, when it is there, a number: in its place from then on, looked at periodically
+	 * without trapping the timer on every command buffer) */
 	{
-		static double lastLook = -1;
+		static uint32_t polls;
 		static int fromFile = -1;
-		if (hm_now() - lastLook >= 0.5) {
-			lastLook = hm_now();
+		if ((__atomic_fetch_add(&polls, 1, __ATOMIC_RELAXED) & 127u) == 0) {
 			FILE *f = fopen("/private/var/tmp/hakios-gmem-off", "r");
 			int v = -1;
 			if (f != NULL) {
 				if (fscanf(f, "%d", &v) != 1) v = -1;
 				fclose(f);
 			}
-			if (v != fromFile) {
-				fromFile = v;
-				if (v >= 0) hm_print("metal_gmem_off=%d from /private/var/tmp/hakios-gmem-off\n", v);
+			const int prev = __atomic_exchange_n(&fromFile, v, __ATOMIC_RELAXED);
+			if (v != prev && v >= 0) {
+				hm_print("metal_gmem_off=%d from /private/var/tmp/hakios-gmem-off\n", v);
 			}
 		}
-		if (fromFile >= 0) return (unsigned)fromFile;
+		const int cur = __atomic_load_n(&fromFile, __ATOMIC_RELAXED);
+		if (cur >= 0) return (unsigned)cur;
 	}
 	if (cycleCount == 0) {
 		return (unsigned)bits;
@@ -8006,14 +8054,16 @@ hm_fps_note(BOOL present, double gpu, double latency, hakios_metal_cb *cb)
 				}
 				const BOOL few = hm_timeline_on() && slowUs > 8000 && slowDraws <= 20 && fewShown < 15;
 				fewShown += few ? 1 : 0;
-				/* (metal_fps=mainpass: the draws of a pass of 40 draws or more over 4 ms, 6 of them -- a frame in motion's
-				 * full-screen pass, which is under the 20 ms a heavy pass is shown from) */
+				/* (metal_fps=draws,mainpass: the draws of a pass of 40 draws or more over 4 ms, 6 of them -- a frame in
+				 * motion's full-screen pass, which is under the 20 ms a heavy pass is shown from; the draws listed need
+				 * metal_fps=draws, and xl keeps one metal_fps= of a line, so both in the one value) */
 				static int mainOn = -1;
 				static unsigned mainShown;
 				if (mainOn < 0) {
 					char args[1024] = "";
 					size_t size = sizeof(args) - 1;
-					mainOn = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "metal_fps=mainpass") != NULL;
+					mainOn = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 &&
+						 (strstr(args, "metal_fps=mainpass") != NULL || strstr(args, "metal_fps=draws,mainpass") != NULL);
 				}
 				const BOOL main = mainOn && slowUs > 4000 && slowDraws >= 40 && mainShown < 6;
 				mainShown += main ? 1 : 0;
@@ -8653,25 +8703,19 @@ static void
 hm_completed(hakios_metal_cb *cb, void *context)
 {
 	HakiosMetalCommandBuffer *self = (HakiosMetalCommandBuffer *)context;
+	const BOOL needTime = hm_fps_on() || hm_timeline_on() || hm_touch_lat_on();
+	const double now = needTime ? hm_now() : 0.0;
 
-	hm_timeline([self hakiosCreatedAt], [self GPUStartTime], hm_now(), (double)hakios_metal_cb_gpu_nanoseconds(cb) / 1e9);
-	{
-		/* (hakios) boot-arg touch_lat=1: "tl: M made US committed US done US gpu US" of every command buffer, in
-		 * the microseconds of mach_absolute_time the other "tl:" lines use (the display's tl: v and tl: y beside it) */
-		static int lines = -1;
-
-		if (lines < 0) {
-			char args[1024] = "";
-			size_t size = sizeof(args) - 1;
-
-			lines = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "touch_lat=1") != NULL;
-		}
-		if (lines) {
-			fprintf(stderr, "tl: M made %.0f committed %.0f done %.0f gpu %.0f\n", [self hakiosCreatedAt] * 1e6,
-				[self GPUStartTime] * 1e6, hm_now() * 1e6, (double)hakios_metal_cb_gpu_nanoseconds(cb) / 1e3);
-		}
+	if (hm_timeline_on()) {
+		hm_timeline([self hakiosCreatedAt], [self GPUStartTime], now, (double)hakios_metal_cb_gpu_nanoseconds(cb) / 1e9);
 	}
-	hm_fps_note(NO, (double)hakios_metal_cb_gpu_nanoseconds(cb) / 1e9, hm_now() - [self GPUStartTime], cb);
+	if (hm_touch_lat_on()) {
+		fprintf(stderr, "tl: M made %.0f committed %.0f done %.0f gpu %.0f\n", [self hakiosCreatedAt] * 1e6,
+			[self GPUStartTime] * 1e6, now * 1e6, (double)hakios_metal_cb_gpu_nanoseconds(cb) / 1e3);
+	}
+	if (hm_fps_on()) {
+		hm_fps_note(NO, (double)hakios_metal_cb_gpu_nanoseconds(cb) / 1e9, now - [self GPUStartTime], cb);
+	}
 	/* hakios-metal's queue thread has no autorelease pool of its own, and the NSError built here and whatever a
 	 * handler autoreleases would otherwise leak, silently, once per command buffer */
 	@autoreleasepool {
@@ -8729,7 +8773,9 @@ hm_completed(hakios_metal_cb *cb, void *context)
 	for (NSArray *w in _waits) {
 		met = met && [[w objectAtIndex:0] hakiosReached:[[w objectAtIndex:1] unsignedLongLongValue]];
 	}
-	hm_fps_encoded(_committedAt - _createdAt, !met || [_queue hakiosDeferring]);
+	if (hm_fps_on()) {
+		hm_fps_encoded(_committedAt - _createdAt, !met || [_queue hakiosDeferring]);
+	}
 	if (!met || [_queue hakiosDeferring]) {
 		/* held: committed to the GPU from the queue's own serial queue once every value it waits for has come */
 		NSArray *waits = [_waits copy];
@@ -8765,10 +8811,10 @@ hm_completed(hakios_metal_cb *cb, void *context)
 		return;
 	}
 	{
-		const double began = hm_now();
+		const double began = hm_fps_on() ? hm_now() : 0.0;
 
 		hakios_metal_cb_commit(_cb, hm_completed, self);
-		hm_fps_commit(hm_now() - began);
+		if (began != 0.0) hm_fps_commit(hm_now() - began);
 	}
 	if (_canaryCount != 0) {
 		const uint32_t fence = hakios_metal_cb_fence(_cb);
@@ -10238,6 +10284,19 @@ hm_spec_words(void)
 	return (unsigned)words;
 }
 
+static BOOL
+hm_spec_glass_on(void)
+{
+	static dispatch_once_t once;
+	static BOOL enabled;
+	dispatch_once(&once, ^{
+		char args[1024] = {0};
+		size_t size = sizeof(args) - 1;
+		enabled = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && hm_client_flag(args, "glass");
+	});
+	return enabled;
+}
+
 /* An uber shader -- a fragment stage of thousands of instructions that reads a small constant buffer -- takes its path
  * through them by that buffer's bytes in every fragment: CoreAnimation's fixed_frag_lph_cpf is 15 000 instructions and
  * one of its draws took 9.6 ms over 1.2 million pixels with its textures' reads gone or not, when the path its
@@ -10248,12 +10307,19 @@ hm_spec_words(void)
 	_specBinding = -1;
 	/* (CoreAnimation's uber shaders, in the window server: RenderBox's uber_fragment in iconservicesagent reads its
 	 * buffer 6 the same way, and specialised on it drew icons with pieces missing that its own program draws) */
-	if (hm_spec_off() || hakios_metal_program_stage_words(_program, 1) < hm_spec_words() || !hm_window_server()) return;
+	if (hm_spec_off() || !hm_window_server()) return;
+	if (hakios_metal_program_stage_words(_program, 1) < hm_spec_words()) {
+		const char *name = strrchr(hakios_metal_program_name(_program), '+');
+		if (name == NULL || strcmp(name + 1, "glass_background_cr_lph") != 0 ||
+		    hakios_metal_gpu_id([_hakiosDevice hakiosDevice]) != 0x06040001 || !hm_spec_glass_on()) return;
+		_specGlass = YES;
+	}
 	for (unsigned i = 0; i < hakios_metal_program_resource_count(_program, 1); i++) {
 		unsigned kind, index, size;
 
 		if (hakios_metal_program_resource(_program, 1, i, &kind, &index, &size) == 0 && kind == HAKIOS_METAL_RESOURCE_CONSTANT_BUFFER &&
-		    size != 0 && size <= 256 && (_specBinding < 0 || (unsigned)index < (unsigned)_specBinding)) {
+		    size != 0 && size <= sizeof(_specFold) && (!_specGlass || (index == 1 && size == 240)) &&
+		    (_specBinding < 0 || (unsigned)index < (unsigned)_specBinding)) {
 			_specBinding = (int)index;
 			_specLength = size;
 		}
@@ -10281,6 +10347,7 @@ hm_spec_words(void)
  * minute of Maps). */
 #define HM_SPEC_QUEUES 3
 #define HM_SPEC_MAX 1024
+#define HM_SPEC_GLASS_MAX 16
 #define HM_SPEC_SYNC_AFTER 8
 #define HM_SPEC_SYNC_US 4000
 /*
@@ -10379,6 +10446,7 @@ hm_fold_keep(uint64_t key, const uint8_t *fold, unsigned length)
 	static dispatch_once_t once;
 
 	if (_specBinding < 0) return _program;
+	const unsigned variantLimit = _specGlass ? HM_SPEC_GLASS_MAX : HM_SPEC_MAX;
 	if ((unsigned)_specBinding >= count || buffers[_specBinding] == NULL) return [self hakiosSpecSaid:1], _program;
 	const uint8_t *bytes = (const uint8_t *)hakios_metal_buffer_contents(buffers[_specBinding]);
 	const uint64_t length = hakios_metal_buffer_length(buffers[_specBinding]), at = offsets[_specBinding];
@@ -10401,9 +10469,10 @@ hm_fold_keep(uint64_t key, const uint8_t *fold, unsigned length)
 	if (ask && !hm_boot_arg_set("metal_spec_whole=1")) {
 		uint8_t fold[256];
 		if (hm_fold_known(foldKey, fold, _specLength)) {
+			const uint8_t zero[sizeof(fold)] = {0};
 			@synchronized(self) {
 				memcpy(_specFold, fold, _specLength);
-				_specFoldKnown = YES;
+				__atomic_store_n(&_specFoldKnown, !_specGlass || memcmp(fold, zero, _specLength) != 0, __ATOMIC_RELEASE);
 			}
 			ask = NO;
 		}
@@ -10418,7 +10487,7 @@ hm_fold_keep(uint64_t key, const uint8_t *fold, unsigned length)
 									      (unsigned)_specBinding, _specLength, fold) : -1;
 			unsigned control = 0;
 			for (unsigned i = 0; i < _specLength; i++) {
-				if (ok != 0) fold[i] = 1;   /* (not said: every byte, as before) */
+				if (ok != 0) fold[i] = !_specGlass;  /* Glass stays generic without a known control mask. */
 				control += fold[i] != 0;
 			}
 			if (hm_fps_on()) {
@@ -10427,13 +10496,13 @@ hm_fold_keep(uint64_t key, const uint8_t *fold, unsigned length)
 			}
 			@synchronized(self) {
 				memcpy(_specFold, fold, _specLength);
-				_specFoldKnown = YES;
+				__atomic_store_n(&_specFoldKnown, !_specGlass || (ok == 0 && control != 0), __ATOMIC_RELEASE);
 			}
 			if (ok == 0 && !whole) hm_fold_keep(foldKey, fold, _specLength);
 			[self release];
 		});
 	}
-	if (!_specFoldKnown) return [self hakiosSpecSaid:2], _program;
+	if (!__atomic_load_n(&_specFoldKnown, __ATOMIC_ACQUIRE)) return [self hakiosSpecSaid:2], _program;
 	uint8_t chosen[256];
 	for (unsigned i = 0; i < _specLength; i++) chosen[i] = _specFold[i] != 0 ? bytes[at + i] : 0;
 	NSData *key = [NSData dataWithBytes:chosen length:_specLength];
@@ -10445,7 +10514,7 @@ hm_fold_keep(uint64_t key, const uint8_t *fold, unsigned length)
 
 		if ([have isKindOfClass:[NSValue class]]) {
 			found = (hakios_metal_program *)[have pointerValue];
-		} else if (have == nil && [_specialised count] < HM_SPEC_MAX) {
+		} else if (have == nil && [_specialised count] < variantLimit) {
 			[_specialised setObject:[NSNull null] forKey:key];
 			start = YES;
 		}
@@ -10455,8 +10524,8 @@ hm_fold_keep(uint64_t key, const uint8_t *fold, unsigned length)
 		unsigned fast = 0;
 		for (unsigned i = 0; i < 8; i++) fast += _specRecentNs[i] != 0 && _specRecentNs[i] <= (uint32_t)HM_SPEC_SYNC_US * 1000;
 		/* (most of the last 8: the first of a module is its translation, 0.15-1 s, and a few miss the stage cache) */
-		cheap = _specCompiled >= HM_SPEC_SYNC_AFTER && fast >= 6;
-		capped = !start && found == _program && [_specialised count] >= HM_SPEC_MAX && [_specialised objectForKey:key] == nil;
+		cheap = !_specGlass && _specCompiled >= HM_SPEC_SYNC_AFTER && fast >= 6;
+		capped = !start && found == _program && [_specialised count] >= variantLimit && [_specialised objectForKey:key] == nil;
 	}
 	if (start && cheap) {
 		/* (here and now: cheaper than a frame of the uber shader) */
@@ -10582,7 +10651,8 @@ hm_fold_keep(uint64_t key, const uint8_t *fold, unsigned length)
 		hm_print("specialise: %s: of %u draws %u specialised; by its own program %u (buffer missing or short), %u (the choosing bytes not "
 			 "known yet), %u (their program compiling), %u (%u contents, no more); %u compiled, %llu us each on average\n",
 			 hakios_metal_program_name(_program), all, _specDraws[0], _specDraws[1], _specDraws[2], _specDraws[3], _specDraws[4],
-			 HM_SPEC_MAX, _specCompiled, _specCompiled ? (unsigned long long)(_specCompileNs / _specCompiled / 1000) : 0ull);
+			 _specGlass ? HM_SPEC_GLASS_MAX : HM_SPEC_MAX, _specCompiled,
+			 _specCompiled ? (unsigned long long)(_specCompileNs / _specCompiled / 1000) : 0ull);
 		memset(_specDraws, 0, sizeof(_specDraws));
 	}
 }
@@ -10668,6 +10738,7 @@ hm_fold_keep(uint64_t key, const uint8_t *fold, unsigned length)
 	_colorTexture = [texture retain];
 	_pass = *pass;
 	_frontFacingWinding = MTLWindingClockwise;   /* Metal's default */
+	_vsTexDirty = YES;
 	hm_mask_begin(&_pass, &_mask);
 	return self;
 }
@@ -10912,6 +10983,7 @@ hm_fold_keep(uint64_t key, const uint8_t *fold, unsigned length)
 	[texture retain];
 	[table[index] release];
 	table[index] = texture;
+	if (vertex) _vsTexDirty = YES;
 	[(HakiosMetalTexture *)texture hakiosRefreshShadow];
 	if (texture != nil && index + 1 > *highest) {
 		*highest = (unsigned)index + 1;
@@ -10936,6 +11008,7 @@ hm_fold_keep(uint64_t key, const uint8_t *fold, unsigned length)
 	[sampler retain];
 	[table[index] release];
 	table[index] = sampler;
+	if (vertex) _vsTexDirty = YES;
 	if (sampler != nil && index + 1 > *highest) {
 		*highest = (unsigned)index + 1;
 	}
@@ -11668,13 +11741,16 @@ hm_trace_draw(const void *which, const char *program, const struct hakios_metal_
 	for (unsigned i = 0; i < _fsHighestSampler; i++) {
 		fsSamp[i] = _fsSamplers[i] != nil ? [_fsSamplers[i] hakiosSampler] : NULL;
 	}
-	for (unsigned i = 0; i < _vsHighestTexture; i++) {
-		vsTex[i] = _vsTextures[i] != nil ? [_vsTextures[i] hakiosTexture] : NULL;
+	if (_vsTexDirty || _vsHighestTexture != 0 || _vsHighestSampler != 0) {
+		for (unsigned i = 0; i < _vsHighestTexture; i++) {
+			vsTex[i] = _vsTextures[i] != nil ? [_vsTextures[i] hakiosTexture] : NULL;
+		}
+		for (unsigned i = 0; i < _vsHighestSampler; i++) {
+			vsSamp[i] = _vsSamplers[i] != nil ? [_vsSamplers[i] hakiosSampler] : NULL;
+		}
+		hakios_metal_cb_set_vertex_textures(cb, vsTex, _vsHighestTexture, vsSamp, _vsHighestSampler);
+		_vsTexDirty = NO;
 	}
-	for (unsigned i = 0; i < _vsHighestSampler; i++) {
-		vsSamp[i] = _vsSamplers[i] != nil ? [_vsSamplers[i] hakiosSampler] : NULL;
-	}
-	hakios_metal_cb_set_vertex_textures(cb, vsTex, _vsHighestTexture, vsSamp, _vsHighestSampler);
 	hakios_metal_program *program = [_pipeline hakiosProgramFor:fs offsets:_fsOffsets count:_fsHighest];
 
 	hm_dump_config(hakios_metal_program_name(program), fs, _fsOffsets, _fsHighest);

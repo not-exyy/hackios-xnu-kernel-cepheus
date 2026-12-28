@@ -822,6 +822,10 @@ class Generate(Sandbox):
         self.assertEqual(self.problems(), '')
         self.assertIn('.rpmh = { .cmd_db = 0x80860000, .cmd_db_size = 0x20000, .rsc = 0x18220000, .tcs_offset = 0xd00 },',
                       boards.table_text(*boards.load()))
+        self.soc('cmd-db-size = <0x20000>;', 'cmd-db-size = <0x20000>;\n\t\taop-descriptor = <0x0c3f0000>;')
+        self.assertEqual(self.problems(), '')
+        self.assertIn('.rpmh = { .cmd_db = 0x80860000, .cmd_db_size = 0x20000, .aop_descriptor = 0x0c3f0000, '
+                      '.rsc = 0x18220000, .tcs_offset = 0xd00 },', boards.table_text(*boards.load()))
 
     def test_the_partition_a_write_may_reach_is_the_boards(self):
         path = self.dir / 'devices/phone/board.dts'

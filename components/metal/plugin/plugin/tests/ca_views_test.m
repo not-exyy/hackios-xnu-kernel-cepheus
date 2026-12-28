@@ -225,9 +225,32 @@ static BOOL boundedPassShapes(void)
     return recorded == 16;
 }
 
+static void checkClientSelection(void)
+{
+    const char *args = "metal=1 metal_procs=backboardd metal_fps=1 fb_te=1";
+    const char *app = "/private/var/containers/Bundle/Application/UUID/Game.app/Game";
+    const char *extension = "/private/var/containers/Bundle/Application/UUID/Game.app/PlugIns/Game.appex/Widget";
+    assert(hm_client_allowed("backboardd", "metal_not=backboardd", NULL));
+    assert(hm_client_allowed("iconservicesagent", args, NULL));
+    assert(hm_client_allowed("WidgetRenderer_Default", args, NULL));
+    assert(!hm_client_allowed("SpringBoard", args, NULL));
+    assert(!hm_client_allowed("Game", args, app));
+    assert(hm_client_allowed("Game", "metal_apps=1", app));
+    assert(!hm_client_allowed("Widget", "arcturus_apps=1", extension));
+    assert(hm_client_allowed("Game", "arcturus_procs=Other,Game\tmetal_not=Game2", NULL));
+    assert(!hm_client_allowed("Game", "metal_all=1 arcturus_not=Other,Game", app));
+    assert(!hm_client_allowed("Game", "metal_apps=1 metal_procs=Game metal_not=Game", app));
+    assert(!hm_client_allowed("iconservicesagent", "metal_icon_cpu=1 metal_all=1", NULL));
+    assert(!hm_client_allowed("Game", "metal_all=10 xmetal_procs=Game metal_procs=Game2", app));
+    assert(!hm_client_allowed("Game", "metal_procs=,Other,, seq=1,Game  ", NULL));
+    assert(!hm_client_allowed(NULL, "metal_all=1", NULL));
+    puts("Metal client selection and 24B156 defaults passed");
+}
+
 int main(void)
 {
     @autoreleasepool {
+        checkClientSelection();
         if (!boundedPassShapes()) return 1;
         hakios_metal_device *gpu = hakios_metal_open_fake();
         assert(gpu != NULL);

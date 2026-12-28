@@ -124,9 +124,13 @@
 
 static const struct adreno_board_profile *gpu_profile;
 static bool a640_native_runtime_active;
+static uint32_t a640_fence_fast;          /* live compositor: sample a completed fence without draining the ring */
 #if __has_include("a640-native/native-engine.h")
 static bool a640_native_lease_reset_required;
 static bool a640_native_runtime_faulted;
+static void v640_dcvs_cost(uint64_t begin, uint64_t end);
+static bool v640_dcvs_running(void);
+static bool v640_bw_running(void);
 static void __attribute__((noreturn)) adreno640_native_runtime_stop(void);
 #endif
 
@@ -3845,7 +3849,7 @@ hakios_adreno_core_mhz(void)
 	if (!gpu_kept || !core_is_on) {
 		return 0;
 	}
-	if (a640_native_runtime_active) return core_khz / 1000;
+	if (a640_native_runtime_active) return __atomic_load_n(&core_khz, __ATOMIC_ACQUIRE) / 1000;
 	hz = measure(GPUCC_DEBUG_GX_GFX3D);
 	return hz == MEASURE_FAILED ? 0 : (hz + 500000) / 1000000;
 }
@@ -3875,7 +3879,7 @@ hakios_gpu_parameter(uint32_t which, uint64_t *value)
 		*value = GPU_CHIP_ID | (uint64_t)speed_bin << 32;
 		return true;
 	case 0x04:                              /* MAX_FREQ */
-		*value = core_khz * 1000ull;
+		*value = __atomic_load_n(&core_khz, __ATOMIC_ACQUIRE) * 1000ull;
 		return true;
 	case 0x05:                              /* TIMESTAMP */
 		*value = mach_absolute_time();
@@ -4110,26 +4114,39 @@ bool
 hakios_gpu_done(uint32_t fence)
 {
 	volatile uint32_t *word = (volatile uint32_t *)(core_scratch.memory + GPU_FENCE_AT);
+	uint32_t observed;
 
 	to_memory((vm_offset_t)word, 4);
-	if (a640_native_runtime_active && gpu_kept && fence && (int32_t)(*word - fence) >= 0) {
+	observed = *word;
+	if ((int32_t)(observed - fence) < 0) {
+		return false;
+	}
+	if (a640_native_runtime_active && gpu_kept && fence) {
+		/* Callers hold the GPU lock. IOSurface and buffer checks often
+		 * alternate between older fences while the ring does newer work. */
 		static uint32_t reported;
-		if (reported != fence) {
-			uint32_t read = 0, write = 0;
-			for (unsigned poll = 0; poll < 100; ++poll) {
+		static uint32_t recent[512];
+		uint32_t *record = a640_fence_fast ? &recent[fence % (sizeof(recent) / sizeof(recent[0]))] : &reported;
+		if (*record != fence) {
+			uint32_t read, write;
+			/* The diagnostic modes can still request an idle-ring snapshot.
+			 * The fence word proves completion independently of the tail. */
+			for (unsigned poll = 0;; ++poll) {
 				read = rd(gpu.base + CP_RB_RPTR);
 				write = rd(gpu.base + CP_RB_WPTR);
-				if (read == write) break;
+				if (a640_fence_fast || read == write || poll == 99) {
+					break;
+				}
 				spin_us(10);
 			}
-			reported = fence;
+			*record = fence;
 			printf("adreno-native: user fence=%u observed=%u RPTR=%u WPTR=%u fault=%#x gpu_fsr=%#x gmu_fsr=%#x global=%#x\n",
-			    fence, *word, read, write, rd(gpu.base + CP_HW_FAULT),
+			    fence, observed, read, write, rd(gpu.base + CP_HW_FAULT),
 			    rd(smmu.base + 0x8000 + SMMU_CB_FSR), rd(smmu.base + 0x9000 + SMMU_CB_FSR),
 			    rd(smmu.base + SMMU_SGFSR));
 		}
 	}
-	return (int32_t)(*word - fence) >= 0;
+	return true;
 }
 
 uint32_t
@@ -4148,6 +4165,119 @@ ring_time(uint32_t fence, uint32_t end)
 	ring(0);
 }
 
+/*
+ * Adapted 2026-12-24 for cepheus from hxfuxyy/iPadOS-nabu d625f98,
+ * drivers/board/adreno_a640.h (adreno_dcvs_next_level) and adreno.c.
+ * APSL-2.0. Use the existing CP timestamps, under the submission lock.
+ * Observe only. The native power lease owns the frequency and HFI.
+ */
+static struct {
+	uint64_t start, last, busy, peak;
+	uint32_t khz;
+	unsigned down_windows;
+} a640_cp_load;
+
+static void
+a640_cp_observe(uint64_t begin, uint64_t end)
+{
+	/* DCVS keeps the 257 MHz boot profile. Use the confirmed rate after each vote. */
+	const uint32_t current = __atomic_load_n(&core_khz, __ATOMIC_ACQUIRE);
+#if __has_include("a640-native/native-engine.h")
+	const bool dcvs = v640_dcvs_running();
+	const bool high = dcvs && v640_bw_running() &&
+	    (current == 427000 || current == 499200 || current == 585000);
+#else
+	const bool dcvs = false, high = false;
+#endif
+	const uint64_t window = 1920000, frame = 86400; /* 100 ms, 4.5 ms at 19.2 MHz */
+	const uint64_t limit = 19200000 * 5; /* discard stale samples and long gaps */
+	if (!gpu_profile || gpu_profile->chip_id != 0x06040001 ||
+	    gpu_profile->speed_count < 2 || gpu_profile->speed_count > 3 ||
+	    gpu_profile->default_speed != gpu_profile->speed_count - 1 ||
+	    (current != 257000 && current != 345000 && !high) ||
+	    (!dcvs && current != gpu_profile->speeds[gpu_profile->default_speed].khz) ||
+	    end <= begin || end - begin > limit) {
+		bzero(&a640_cp_load, sizeof(a640_cp_load));
+		return;
+	}
+	if (a640_cp_load.khz != current || begin < a640_cp_load.last ||
+	    end - a640_cp_load.start > limit) {
+		bzero(&a640_cp_load, sizeof(a640_cp_load));
+	}
+	if (!a640_cp_load.last) {
+		a640_cp_load.khz = current;
+		a640_cp_load.start = begin;
+	}
+	a640_cp_load.last = end;
+	a640_cp_load.busy += end - begin;
+	if (end - begin > a640_cp_load.peak) {
+		a640_cp_load.peak = end - begin;
+	}
+	uint64_t elapsed = end - a640_cp_load.start;
+	if (elapsed < window) {
+		return;
+	}
+
+	/* Nabu's 60% occupancy and peak tests scaled to the lower OPP.
+	 * Compare in ticks, without rounding or overflowing on long gaps. */
+	uint32_t low = gpu_profile->speeds[1].khz;
+	uint32_t hint = current;
+	if (low && low < current && a640_cp_load.busy * current * 5 <= elapsed * low * 3 &&
+	    a640_cp_load.peak * current <= frame * low) {
+		if (a640_cp_load.down_windows < 3) {
+			a640_cp_load.down_windows++;
+		}
+		if (a640_cp_load.down_windows == 3) {
+			hint = low;
+		}
+	} else {
+		a640_cp_load.down_windows = 0;
+	}
+	hakios_tl("tl: a640 cp window_us=%u busy_pct=%u peak_us=%u current_khz=%u hint_khz=%u\n",
+	    (unsigned)(elapsed * 10 / 192), (unsigned)(100 * a640_cp_load.busy / elapsed),
+	    (unsigned)(a640_cp_load.peak * 10 / 192), current, hint);
+	a640_cp_load.start = end;
+	a640_cp_load.busy = a640_cp_load.peak = 0;
+}
+
+/* Adapted 2026-12-24, iPadOS-nabu d625f98 adreno.c gpu_doorbell (APSL-2.0).
+ * Queue latency uses the same 19.2 MHz timebase on both sides of the WPTR write. */
+static uint32_t a640_queue;
+static struct { uint32_t fence, ticks; } a640_doorbell[GPU_TIMES];
+
+static void
+a640_queue_mark(uint32_t fence)
+{
+	if (a640_queue != 1 || !a640_native_runtime_active || !gpu_kept || !gpu_log ||
+	    !gpu_profile || gpu_profile->chip_id != 0x06040001) {
+		return;
+	}
+	uint32_t slot = fence % GPU_TIMES;
+	a640_doorbell[slot].fence = 0;
+	/* Same two external checks used before adopting the native ring. */
+	if (!gpu.base || !gmu.base || !gpucc.base ||
+	    (rd(gmu.base + GMU_SPTPRAC_PWR_CLK_STATUS) & 0xc0) ||
+	    !(rd(gpucc.base + GPUCC_GX_GDSCR) & GDSC_POWER_ON)) {
+		return;
+	}
+	a640_doorbell[slot].ticks = rd(gpu.base + GPU_WORD(CP_ALWAYS_ON_COUNTER));
+	a640_doorbell[slot].fence = fence;
+}
+
+static void
+a640_queue_report(uint32_t fence, uint64_t begin)
+{
+	uint32_t slot = fence % GPU_TIMES;
+	if (a640_queue == 1 && fence && a640_doorbell[slot].fence == fence) {
+		/* Unsigned subtraction tolerates one low-word wrap. */
+		uint32_t ticks = (uint32_t)begin - a640_doorbell[slot].ticks;
+		a640_doorbell[slot].fence = 0;
+		if (ticks < 19200000u * 5) {
+			hakios_tl("tl: a640 q %u doorbell_to_start_us %u\n", fence, ticks * 10 / 192);
+		}
+	}
+}
+
 /* Add up the times of the submissions the core has finished since this was last done. */
 static void
 gpu_times(void)
@@ -4157,15 +4287,29 @@ gpu_times(void)
 
 	to_memory(core_scratch.memory, 4096);
 	done = *(volatile uint32_t *)(core_scratch.memory + GPU_FENCE_AT);
+	const bool observe = a640_native_runtime_active && gpu_kept && gpu_log;
+	if (a640_native_runtime_active && (!observe || done - gpu_timed > GPU_TIMES)) {
+		bzero(&a640_cp_load, sizeof(a640_cp_load));
+	}
 	if (done - gpu_timed > GPU_TIMES) {
 		gpu_timed = done - GPU_TIMES;           /* (the older ones have been written over) */
 	}
 	while (gpu_timed != done) {
 		uint32_t slot = ++gpu_timed % GPU_TIMES;
 
-		if (gpu_timed != 0 && times[2 * slot + 1] > times[2 * slot]) {
+		uint64_t begin = times[2 * slot], end = times[2 * slot + 1];
+		if (observe && gpu_timed != 0) {
+#if __has_include("a640-native/native-engine.h")
+			v640_dcvs_cost(begin, end);
+#endif
+			a640_cp_observe(begin, end);
+			if (end > begin) {
+				a640_queue_report(gpu_timed, begin);
+			}
+		}
+		if (gpu_timed != 0 && end > begin) {
 			static const uint32_t under[6] = { 1920, 4800, 9600, 19200, 38400, 76800 };     /* (19.2 ticks a microsecond) */
-			uint64_t ticks = times[2 * slot + 1] - times[2 * slot];
+			uint64_t ticks = end - begin;
 			unsigned by = 0;
 
 			if (gpu_log) {
@@ -4173,7 +4317,7 @@ gpu_times(void)
 				 * GPU's always-on counter (19.2 MHz, as the processor's; from another origin, some 21525 s from mach
 				 * time on redwood, so against iokit/Kernel/BoardGPU.cpp's tl: Q, when it was given, the gaps
 				 * between submissions are what compare) */
-				hakios_tl("tl: q %u took %llu from %llu\n", gpu_timed, ticks * 10 / 192, times[2 * slot] * 10 / 192);
+				hakios_tl("tl: q %u took %llu from %llu\n", gpu_timed, ticks * 10 / 192, begin * 10 / 192);
 			}
 
 			while (by < 6 && ticks >= under[by]) {
@@ -4222,6 +4366,10 @@ hakios_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t cou
 	 * caller holds the lock hakios_gpu_stop() is called under, so what it sees here stays so until it lets go; a
 	 * submission that looked before taking the lock -- BoardGPU.cpp's externalMethod -- is turned away here.)
 	 */
+#if __has_include("a640-native/native-engine.h")
+	if (a640_native_runtime_active && __atomic_load_n(&a640_native_runtime_faulted, __ATOMIC_ACQUIRE))
+		return 0;
+#endif
 	if (!gpu_kept) {
 		return 0;
 	}
@@ -4261,6 +4409,7 @@ hakios_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t cou
 	ring(CORE_SCRATCH_ADDRESS + GPU_FENCE_AT);
 	ring(0);
 	ring(gpu_fence);
+	a640_queue_mark(gpu_fence);
 	ring_send();
 	return gpu_fence;
 }
@@ -4805,79 +4954,282 @@ hakios_display_scan(uint32_t *frame, uint32_t *line)
 }
 
 /*
- * Cepheus keeps the bootloader's display configuration. Observe the panel's TE
- * pin and the command-mode read pointer without changing pin mux or clocks.
- * The register offsets match Xiaomi's SM8150 downstream display and clock trees.
+ * SM8150 downstream uses INTF1 for the DSI0 command encoder. Its write
+ * pointer follows DPU transfers, while RD_PTR follows the panel's TE.
+ * The firmware owns these clocks. GCC reports halt even with HWCG on.
  */
-static void
-cepheus_te_probe(void)
+#define CEPHEUS_DISP_INTF1          0x6b800
+#define CEPHEUS_DISP_DSI0           0x94000
+#define CEPHEUS_DISP_GCC_AHB        0x0010b00c
+#define CEPHEUS_DISP_GCC_HWCG       (1u << 1)
+#define CEPHEUS_DSI_MDP_BUSY        (1u << 2)
+#define CEPHEUS_SCAN_LINES          2340u
+
+static bool
+cepheus_display_clock_on(uint32_t value)
 {
-	const vm_offset_t gpio = ml_io_map_unmappable(0x03908000, PAGE_SIZE, VM_WIMG_IO);
-	const vm_offset_t gcc_map = ml_io_map_unmappable(0x0010b00c & ~PAGE_MASK, PAGE_SIZE, VM_WIMG_IO);
-	const vm_offset_t disp_map = ml_io_map_unmappable(0x0af00000, PAGE_SIZE, VM_WIMG_IO);
-	const vm_offset_t intf_map = ml_io_map_unmappable(0x0ae6b800 & ~PAGE_MASK, PAGE_SIZE, VM_WIMG_IO);
-	const vm_offset_t intf = intf_map + (0x0ae6b800 & PAGE_MASK);
-	const uint32_t gcc_ahb = gcc_map ? rd(gcc_map + (0x0010b00c & PAGE_MASK)) : ~0u;
-	uint32_t power = 0, ahb = ~0u, vsync = ~0u, counter_cfg = 0;
-	if (disp_map && (gcc_ahb & (CBCR_ENABLE | CBCR_OFF)) == CBCR_ENABLE) {
-		power = rd(disp_map + 0x3000);
-		ahb = rd(disp_map + 0x2080);
-		vsync = rd(disp_map + 0x2024);
+	return (value & (CBCR_ENABLE | CBCR_OFF)) == CBCR_ENABLE;
+}
+
+static bool
+cepheus_display_probe_ready(vm_offset_t gcc_map, vm_offset_t disp)
+{
+	uint32_t ahb = rd(gcc_map + (CEPHEUS_DISP_GCC_AHB & PAGE_MASK));
+
+	if (ahb == ~0u || !(ahb & CBCR_ENABLE) ||
+	    ((ahb & CBCR_OFF) && !(ahb & CEPHEUS_DISP_GCC_HWCG))) {
+		return false;
 	}
-	const bool read_intf = intf_map && power != ~0u && (power & GDSC_POWER_ON) &&
-	    (ahb & (CBCR_ENABLE | CBCR_OFF)) == CBCR_ENABLE;
-	printf("fb-te: gpio_cfg=%#x gcc_ahb=%#x power=%#x ahb=%#x vsync=%#x intf=%d\n",
-	    gpio ? rd(gpio) : ~0u, gcc_ahb, power, ahb, vsync, read_intf);
-	if (read_intf) {
-		counter_cfg = rd(intf + 0x288);
-		printf("fb-te: timing=%#x source=%#x cfg=%#x height=%u init=%u rd_irq=%u write=%#x\n",
-		    rd(intf), rd(intf + 0x280), counter_cfg, rd(intf + 0x28c), rd(intf + 0x294),
-		    rd(intf + 0x2a4), rd(intf + 0x2b0));
+	uint32_t power = rd(disp + 0x3000);
+	return power != ~0u && (power & GDSC_POWER_ON) &&
+	    cepheus_display_clock_on(rd(disp + 0x2080)) && /* AHB */
+	    cepheus_display_clock_on(rd(disp + 0x200c)) && /* MDP */
+	    cepheus_display_clock_on(rd(disp + 0x2024)) && /* VSYNC */
+	    cepheus_display_clock_on(rd(disp + 0x2004)) && /* DSI PCLK0 */
+	    cepheus_display_clock_on(rd(disp + 0x2028)) && /* BYTE0 */
+	    cepheus_display_clock_on(rd(disp + 0x202c)) && /* BYTE0_INTF */
+	    cepheus_display_clock_on(rd(disp + 0x2038));   /* ESC0 */
+}
+
+/*
+ * Use only the observed firmware path: VIG0, CTL0, INTF1, and one
+ * full panel transfer at each TE. This check never votes a clock on.
+ */
+static vm_offset_t cepheus_scan_gcc, cepheus_scan_disp, cepheus_scan_mdss;
+
+bool
+hakios_cepheus_scan_active(void)
+{
+	const struct hakios_board *board = hakios_board();
+	if (!board || strcmp(board->name, "cepheus") != 0 || board->backlight.dsi <= CEPHEUS_DISP_DSI0) {
+		return false;
 	}
-	const bool read_counter = read_intf && counter_cfg != ~0u && (counter_cfg & (1u << 19));
-	const uint32_t pin_initial = gpio ? rd(gpio + 4) & 1u : 0;
-	uint32_t pin = pin_initial, count = read_counter ? rd(intf + 0x298) : 0;
-	const uint32_t initial = count;
-	uint64_t gpio_at[24], frame_at[16], began_ns, now_ns;
-	uint32_t frame_value[16];
-	unsigned edges = 0, frames = 0, changes = 0;
-	absolutetime_to_nanoseconds(mach_absolute_time(), &began_ns);
+	if (!cepheus_scan_gcc) {
+		cepheus_scan_gcc = ml_io_map_unmappable(CEPHEUS_DISP_GCC_AHB & ~PAGE_MASK, PAGE_SIZE, VM_WIMG_IO);
+	}
+	if (!cepheus_scan_disp) {
+		cepheus_scan_disp = ml_io_map_unmappable(0x0af00000, PAGE_SIZE, VM_WIMG_IO);
+	}
+	if (!cepheus_scan_mdss) {
+		cepheus_scan_mdss = ml_io_map_unmappable(board->backlight.dsi - CEPHEUS_DISP_DSI0,
+		    round_page(CEPHEUS_DISP_DSI0 + 0x200), VM_WIMG_IO);
+	}
+	if (!cepheus_scan_gcc || !cepheus_scan_disp || !cepheus_scan_mdss ||
+	    !cepheus_display_probe_ready(cepheus_scan_gcc, cepheus_scan_disp)) {
+		return false;
+	}
+	vm_offset_t intf = cepheus_scan_mdss + CEPHEUS_DISP_INTF1;
+	vm_offset_t ctl = cepheus_scan_mdss + 0x2000, vig = cepheus_scan_mdss + 0x5000;
+	uint32_t wr = rd(intf + 0x2b0) & 0xffff;
+
+	return rd(intf) == 0 && rd(intf + 0x25c) == 0 &&
+	    rd(intf + 0x288) == 0x180088 && rd(intf + 0x2a0) == CEPHEUS_SCAN_LINES &&
+	    rd(intf + 0x2b4) == 0x80000001 && wr <= CEPHEUS_SCAN_LINES &&
+	    rd(ctl + 0xf4) == 2 && rd(ctl) == 0x1000005 &&
+	    rd(vig + 0x14) == 0x9c000000 && rd(vig + 0x24) == 4320 &&
+	    rd(vig) == (CEPHEUS_SCAN_LINES << 16 | 1080) && rd(vig + 8) == 0 &&
+	    rd(vig + 0xc) == (CEPHEUS_SCAN_LINES << 16 | 1080);
+}
+
+/* Recover the latest transfer start if the sampler missed the short GPIO pulse. */
+bool
+hakios_cepheus_scan_phase(uint64_t *edge)
+{
+	if (!cepheus_scan_mdss) {
+		return false;
+	}
+	vm_offset_t intf = cepheus_scan_mdss + CEPHEUS_DISP_INTF1;
+	vm_offset_t dsi = cepheus_scan_mdss + CEPHEUS_DISP_DSI0;
+	uint64_t limit;
+	nanoseconds_to_absolutetime(3200000, &limit);
+	limit += mach_absolute_time();
+	uint32_t previous = 0;
+	uint64_t previous_at = 0;
+
 	do {
-		absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
-		if (gpio) {
-			const uint32_t next = rd(gpio + 4) & 1u;
-			if (next != pin && edges < sizeof(gpio_at) / sizeof(gpio_at[0])) {
-				gpio_at[edges++] = (now_ns - began_ns) / 1000;
-			}
-			pin = next;
+		if (!cepheus_display_probe_ready(cepheus_scan_gcc, cepheus_scan_disp)) {
+			return false;
 		}
-		if (read_counter) {
-			const uint32_t next = rd(intf + 0x298);
-			changes += next != count;
-			if ((next >> 16) != (count >> 16) && frames < sizeof(frame_at) / sizeof(frame_at[0])) {
-				frame_at[frames] = (now_ns - began_ns) / 1000;
-				frame_value[frames++] = next;
+		uint32_t status = rd(dsi + 0x008);
+		uint64_t before = mach_absolute_time();
+		uint32_t wr = rd(intf + 0x2b0) & 0xffff;
+		uint64_t at = before + (mach_absolute_time() - before) / 2;
+		if (status != ~0u && (status & CEPHEUS_DSI_MDP_BUSY) && wr > 0 && wr < CEPHEUS_SCAN_LINES) {
+			if (previous && wr > previous) {
+				uint64_t expected, slack;
+				nanoseconds_to_absolutetime((uint64_t)(wr - previous) * 5904, &expected);
+				nanoseconds_to_absolutetime(16000, &slack);
+				if (at - previous_at <= expected + slack && at - previous_at + slack >= expected) {
+					uint64_t offset;
+					nanoseconds_to_absolutetime((uint64_t)wr * 5904, &offset);
+					*edge = at - offset;
+					return true;
+				}
 			}
-			count = next;
+			previous = wr;
+			previous_at = at;
+		} else {
+			previous = 0;
 		}
-		delay(5);
-	} while (now_ns - began_ns < 160000000);
-	printf("fb-te: span_us=%llu pin_initial=%u edges=%u counter_first=%#x counter_last=%#x changes=%u frames=%u\n",
-	    (now_ns - began_ns) / 1000, pin_initial, edges, initial, count, changes, frames);
-	for (unsigned i = 0; i < edges; i++) {
-		printf("fb-te: pin=%u at_us=%llu\n", pin_initial ^ ((i + 1) & 1u), gpio_at[i]);
+		delay(30);
+	} while (mach_absolute_time() < limit);
+	return false;
+}
+
+static void
+cepheus_display_probe_config(vm_offset_t mdss)
+{
+	vm_offset_t intf = mdss + CEPHEUS_DISP_INTF1;
+	vm_offset_t dsi = mdss + CEPHEUS_DISP_DSI0;
+
+	printf("fb-scan: intf1 mux=%#x timing=%#x te_cfg=%#x height=%u start=%u wr_irq=%u ar=%#x dsi=%#x status=%#x\n",
+	    rd(intf + 0x25c), rd(intf), rd(intf + 0x288), rd(intf + 0x28c), rd(intf + 0x2a0),
+	    rd(intf + 0x2a8), rd(intf + 0x2b4), rd(dsi + 0x004), rd(dsi + 0x008));
+	/* Physical stage fields from the SM8150 downstream CTL table. */
+	static const struct {
+		uint32_t lm, ext1, ext2, ext3;
+	} masks[] = {
+		{ 7u << 0, 1u << 0, 0, 15u << 0 },
+		{ 7u << 3, 1u << 2, 0, 15u << 4 },
+		{ 7u << 6, 1u << 4, 0, 15u << 8 },
+		{ 7u << 26, 1u << 6, 0, 15u << 12 },
+		{ 7u << 18, 1u << 16, 15u << 8, 0 },
+		{ 7u << 21, 1u << 18, 15u << 12, 0 },
+		{ 0, 0, (15u << 0) | (15u << 16), 0 },
+		{ 0, 0, (15u << 4) | (15u << 20), 0 }
+	};
+	static const uint32_t mixer[] = { 0, 4, 8, 0xc, 0x10, 0x24 };
+	unsigned staged = 0;
+	for (unsigned i = 0; i < 6; i++) {
+		vm_offset_t ctl = mdss + 0x2000 + i * 0x200;
+		uint32_t top = rd(ctl + 0x14), active = rd(ctl + 0xf4);
+		printf("fb-scan: ctl%u top=%#x active=%#x flush=%#x\n", i, top, active, rd(ctl + 0x18));
+		if (top == ~0u || active == ~0u || (!(active & (1u << 1)) && !(top & (1u << 17)))) {
+			continue;
+		}
+		for (unsigned lm = 0; lm < sizeof(mixer) / sizeof(mixer[0]); lm++) {
+			uint32_t base = rd(ctl + mixer[lm]);
+			uint32_t ext1 = rd(ctl + 0x40 + 4 * lm), ext2 = rd(ctl + 0x70 + 4 * lm);
+			uint32_t ext3 = rd(ctl + 0xa0 + 4 * lm);
+
+			if ((base | ext1 | ext2 | ext3) == 0 || base == ~0u) {
+				continue;
+			}
+			printf("fb-scan: ctl%u lm%u=%#x ext1=%#x ext2=%#x ext3=%#x\n", i, lm, base, ext1, ext2, ext3);
+			for (unsigned pipe = 0; pipe < sizeof(masks) / sizeof(masks[0]); pipe++) {
+				if ((base & masks[pipe].lm) || (ext1 & masks[pipe].ext1) ||
+				    (ext2 & masks[pipe].ext2) || (ext3 & masks[pipe].ext3)) {
+					staged |= 1u << pipe;
+				}
+			}
+		}
 	}
-	for (unsigned i = 0; i < frames; i++) {
-		printf("fb-te: frame_count=%u line=%u at_us=%llu\n", frame_value[i] >> 16, frame_value[i] & 0xffff, frame_at[i]);
+	for (unsigned i = 0; i < 8; i++) {
+		if (!(staged & (1u << i))) {
+			continue;
+		}
+		vm_offset_t pipe = mdss + (i < 4 ? 0x5000 : 0x25000) + (i % 4) * 0x2000;
+		printf("fb-scan: %s%u addr=%#x stride=%#x src=%#x offset=%#x dst=%#x fmt=%#x mode=%#x\n",
+		    i < 4 ? "vig" : "dma", i % 4, rd(pipe + 0x14), rd(pipe + 0x24), rd(pipe),
+		    rd(pipe + 8), rd(pipe + 0xc), rd(pipe + 0x30), rd(pipe + 0x38));
 	}
-	if (intf_map) ml_io_unmap(intf_map, PAGE_SIZE);
-	if (disp_map) ml_io_unmap(disp_map, PAGE_SIZE);
+}
+
+static void
+cepheus_display_probe_sample(vm_offset_t gpio, vm_offset_t gcc_map, vm_offset_t disp, vm_offset_t mdss)
+{
+	struct {
+		uint32_t us, gpio, status, wr, panel;
+	} events[96];
+	vm_offset_t intf = mdss + CEPHEUS_DISP_INTF1;
+	vm_offset_t dsi = mdss + CEPHEUS_DISP_DSI0;
+	uint64_t start, now, prior, longest = 0;
+	uint32_t prev_gpio = ~0u, prev_scan = ~0u, prev_wr = 0, min_wr = ~0u, max_wr = 0;
+	unsigned count = 0, samples = 0;
+	bool ready = true;
+
+	absolutetime_to_nanoseconds(mach_absolute_time(), &start);
+	prior = now = start;
+	do {
+		if (!cepheus_display_probe_ready(gcc_map, disp)) {
+			ready = false;
+			break;
+		}
+		uint32_t pin = rd(gpio + 4) & 1u;
+		uint32_t status = rd(dsi + 0x008);
+		uint32_t wr = rd(intf + 0x2b0) & 0xffff;
+		uint32_t scan = (status & CEPHEUS_DSI_MDP_BUSY) | (wr > 0 && wr < CEPHEUS_SCAN_LINES);
+		absolutetime_to_nanoseconds(mach_absolute_time(), &now);
+		if (pin != prev_gpio || scan != prev_scan || wr / 585 != prev_wr / 585 || wr < prev_wr) {
+			events[count++] = (__typeof__(events[0])){
+				(uint32_t)((now - start) / 1000), pin, status, wr, rd(intf + 0x298)
+			};
+		}
+		prev_gpio = pin;
+		prev_scan = scan;
+		prev_wr = wr;
+		min_wr = wr < min_wr ? wr : min_wr;
+		max_wr = wr > max_wr ? wr : max_wr;
+		longest = now - prior > longest ? now - prior : longest;
+		prior = now;
+		samples++;
+		delay(8);
+	} while (now - start < 150000000 && count < sizeof(events) / sizeof(events[0]));
+
+	printf("fb-scan: window base_us=%llu span_us=%llu samples=%u max_gap_us=%llu wr_min=%u wr_max=%u clocks=%u events=%u\n",
+	    start / 1000, (now - start) / 1000, samples, longest / 1000, min_wr, max_wr, ready, count);
+	for (unsigned i = 0; i < count; i++) {
+		printf("fb-scan: at_us=%u te=%u status=%#x wr=%u panel=%#x\n",
+		    events[i].us, events[i].gpio, events[i].status, events[i].wr, events[i].panel);
+	}
+}
+
+static void
+cepheus_te_probe(void *argument __unused, wait_result_t result __unused)
+{
+	const struct hakios_board *board = hakios_board();
+	if (!board || strcmp(board->name, "cepheus") != 0 || board->backlight.dsi <= CEPHEUS_DISP_DSI0) {
+		return;
+	}
+	const vm_offset_t gpio = ml_io_map_unmappable(0x03908000, PAGE_SIZE, VM_WIMG_IO);
+	const vm_offset_t gcc_map = ml_io_map_unmappable(CEPHEUS_DISP_GCC_AHB & ~PAGE_MASK, PAGE_SIZE, VM_WIMG_IO);
+	const vm_offset_t disp = ml_io_map_unmappable(0x0af00000, PAGE_SIZE, VM_WIMG_IO);
+	const vm_size_t size = round_page(CEPHEUS_DISP_DSI0 + 0x200);
+	const vm_offset_t mdss = ml_io_map_unmappable(board->backlight.dsi - CEPHEUS_DISP_DSI0, size, VM_WIMG_IO);
+
+	if (gpio && gcc_map && disp && mdss) {
+		static const uint32_t pause_ms[] = { 0, 130000, 18000, 17500, 25000, 30000 };
+		bool reported = false;
+
+		for (unsigned i = 0; i < sizeof(pause_ms) / sizeof(pause_ms[0]); i++) {
+			if (pause_ms[i]) {
+				sleep_ms(pause_ms[i]);
+			}
+			if (!cepheus_display_probe_ready(gcc_map, disp)) {
+				printf("fb-scan: window %u blocked by firmware clock state\n", i);
+				continue;
+			}
+			if (!reported) {
+				cepheus_display_probe_config(mdss);
+				reported = true;
+			}
+			cepheus_display_probe_sample(gpio, gcc_map, disp, mdss);
+		}
+	} else {
+		printf("fb-scan: MMIO mapping failed\n");
+	}
+	if (mdss) ml_io_unmap(mdss, size);
+	if (disp) ml_io_unmap(disp, PAGE_SIZE);
 	if (gcc_map) ml_io_unmap(gcc_map, PAGE_SIZE);
 	if (gpio) ml_io_unmap(gpio, PAGE_SIZE);
+	thread_terminate(current_thread());
 }
 
 static vm_offset_t cepheus_te_gpio;
 static uint64_t cepheus_te_last, cepheus_te_period;
+static bool cepheus_te_sleep;
+extern bool hakios_backlight_awake(void);
+extern void hakios_backlight_wait_on(void);
 
 /* Find a rising edge. Ignore a high level already present when the window opens. */
 static uint64_t
@@ -4909,6 +5261,13 @@ cepheus_te_thread(void *arg __unused, wait_result_t result __unused)
 	uint64_t edge = 0, period = 0;
 	unsigned samples = 0, misses = 0, reports = 0;
 	for (;;) {
+		if (cepheus_te_sleep && !hakios_backlight_awake()) {
+			__atomic_store_n(&cepheus_te_last, 0, __ATOMIC_RELEASE);
+			period = 0;
+			hakios_tl("fb-te: paused with display off\n");
+			hakios_backlight_wait_on();
+			hakios_tl("fb-te: resuming after display wake\n");
+		}
 		if (period != 0) {
 			/* Recheck one real TE edge every four refreshes, within a bounded window. */
 			const unsigned span = 4 * (misses + 1);
@@ -4984,6 +5343,9 @@ hakios_display_te_start(void)
 	if (!cepheus_te_gpio) {
 		return false;
 	}
+	uint32_t thermal = 0;
+	PE_parse_boot_argn("thermal", &thermal, sizeof(thermal));
+	cepheus_te_sleep = thermal == 2;
 	thread_t thread;
 	/* GPIO8 was left as mdp_vsync. The driver needs only the input status. */
 	if ((rd(cepheus_te_gpio) & 0x23c) != 4 ||
@@ -5002,7 +5364,8 @@ hakios_display_te(uint64_t *edge, uint64_t *period)
 {
 	*edge = __atomic_load_n(&cepheus_te_last, __ATOMIC_ACQUIRE);
 	*period = __atomic_load_n(&cepheus_te_period, __ATOMIC_RELAXED);
-	return *edge != 0 && *period != 0 && mach_absolute_time() - *edge < 12 * *period;
+	return (!cepheus_te_sleep || hakios_backlight_awake()) &&
+	    *edge != 0 && *period != 0 && mach_absolute_time() - *edge < 12 * *period;
 }
 
 /*
@@ -5078,6 +5441,7 @@ blocks_of_board(void)
 
 #if __has_include("a640-native/native-engine.h")
 #define HAKIOS_A640_NATIVE_BUILT 1
+#include "kconfig.h"
 #include "a640-native/native-engine.h"
 #include "a640-native/native-runtime.h"
 #include "a640-native/native-owner.h"
@@ -5098,15 +5462,23 @@ hakios_adreno_init(void)
 	if (hakios_board_has(HAKIOS_HAS_GPU_A640)) {
 		uint32_t native = 0, te_probe = 0;
 		PE_parse_boot_argn("adreno_native", &native, sizeof(native));
+		if (native == 7) {
+			PE_parse_boot_argn("a640_fence_fast", &a640_fence_fast, sizeof(a640_fence_fast));
+			PE_parse_boot_argn("a640_queue", &a640_queue, sizeof(a640_queue));
+		}
 		if (PE_parse_boot_argn("fb_te_probe", &te_probe, sizeof(te_probe)) && te_probe == 1 &&
 		    strcmp(hakios_board()->name, "cepheus") == 0) {
-			cepheus_te_probe();
+			thread_t probe;
+			if (kernel_thread_start(cepheus_te_probe, NULL, &probe) == KERN_SUCCESS) {
+				thread_set_thread_name(probe, "panel-scan-probe");
+				thread_deallocate(probe);
+			}
 		}
 		if (native) {
 #ifdef HAKIOS_A640_NATIVE_BUILT
 			adreno640_native_run(native);
 #else
-			printf("adreno-native: build with devices/cepheus/a640/build-kit.sh OUT native-cp\n");
+			printf("adreno-native: build with cepheus/a640/build-kit.sh native-cp\n");
 #endif
 			return;
 		}

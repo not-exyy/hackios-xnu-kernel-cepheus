@@ -166,7 +166,8 @@ struct hakios_board {
 
 	/* the SoC's own pins (soc: pins { }) */
 	struct {
-		uint32_t tlmm;                  /* where GPIO 0's registers are; GPIO n's are 0x1000 n further */
+		uint32_t tlmm, size;       /* zero size selects linear 4 KiB pages */
+		const uint32_t *offsets;   /* tiled controller, one offset per GPIO */
 	} pins;
 
 	/* the SMMU that stands between the SoC's devices and memory (soc: smmu { }); the GPU has its own (adreno { }) */
@@ -219,7 +220,7 @@ struct hakios_board {
 
 	/* RPMh (soc: rpmh { }): the command database the firmware left, and this system's sequencer */
 	struct {
-		uint32_t cmd_db, cmd_db_size;
+		uint32_t cmd_db, cmd_db_size, aop_descriptor;
 		uint32_t rsc, tcs_offset;       /* the application processor's "drv-2"; where its slot sets begin */
 	} rpmh;
 
@@ -300,7 +301,9 @@ struct hakios_board {
 	struct {
 		uint32_t serial_engine, wrapper;
 		uint32_t clocks[3], clock_source, vote_register;
-		uint8_t votes[5], uart_pins[4], uart_function, sw_ctrl;
+		uint8_t votes[5], uart_pins[4], uart_function;
+		int16_t sw_ctrl, enable_gpio;
+		bool wcn3990, qca6390;
 		uint16_t enable_ppid;
 		uint8_t supply_count;
 		const char *supplies[8], *rf_clock;

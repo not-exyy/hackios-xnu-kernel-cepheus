@@ -1,0 +1,17 @@
+{
+  "adreno640_hfi_plan.h": "172629ef3109294eec19bfaf03ae2d8cbad9d4a380b2c30b89b7fa52bf87d970",
+  "adreno640_vayu_clock.h": "a5a26dffcbcb40b25ecdda32a921a85f9ace33647ff6a66f4d40ec125e07ae49",
+  "adreno640_vayu_hfi.h": "ff230d9cead611f425d7e3187ad908b19684b3ec926661b5e3ef6288fc5230e6",
+  "cmd_db.h": "3514c148ee10af61a87143bfe34a85da76e6c0c31bdabf2bfa25d67a17628c6c",
+  "gpu-lease.h": "2a1dd2de2251cd5460fd0ddc6f80d5438e3edf67c9057f9c13f1626d91e174f6",
+  "native-compute-data.h": "87ff3bc731963914dfcb31f3796bf389d3e2c89c69d5b1dfab968d624d8d5f3c",
+  "native-engine.h": "75179ca8167a8868972db23a5fc0b920ad427c0a19a5e8facd99d309589ab0ea",
+  "native-inventory.h": "ca7fa46f2616db33b95ccdbcd45646480e4d7aa6c70f8256a6f6013ee6ca5298",
+  "native-memory.h": "20740745bb5a0fe5605b5f41741a35611ecbbc74065e6c77d59464c1970e2300",
+  "native-owner.h": "9cd3c73eda08c6ebb48fbeff30acbec0bcb4a85e6fbab667d7618e2c90953baa",
+  "native-render-stream.inc": "7ca4293b00bcc1de5e9d4f4a9a3cd272fb4aefa9874c74592960db8f50cb62b0",
+  "native-runtime.h": "47d40a6de1953931277bed66cb776cbef3932c92c4235c040cec6285f9f4d965",
+  "native-sequence.h": "258577d1dec87346be738e092584d501ddb2c904381018682c21656562fa8c23",
+  "native-stock.h": "ec1d37eafa570f947b343a6803d033677204b9bbace46fd594c475ac4c1ea2c5",
+  "smmu.h": "22aed623080c31f48d60beb13dbd42776b9f3837022ff48087118e01c41ba56a"
+}

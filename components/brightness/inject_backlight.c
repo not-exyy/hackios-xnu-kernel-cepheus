@@ -19,7 +19,7 @@
  * screen dims and goes dark some ten seconds after the last touch. On this phone that came seconds after
  * the first frame (the user interface takes minutes to come up), and the panel cannot really dim. Every
  * timeout of -[SBBacklightIdleTimer _effectiveTimeoutForBaseTimeout:] (dim, sleep) is a day longer:
- * the screen stays lit until the side button turns it off.
+ * the screen stays lit until the side button turns it off. bl_idle=1 keeps SpringBoard's standard timeouts.
  *
  * The panel follows the display mode as well, through the kernel's backlight (hw.backlight.power,
  * Documentation/backlight.md): a mode named Off makes the panel dark when its ramp is over, one with Dim in
@@ -202,7 +202,7 @@ transition(id self, SEL selector, long long mode, double duration, id curve_chan
 }
 
 /* Darwin's function that names a display mode, by the names it has had */
-static void
+static bool
 mode_name_init(void)
 {
 	static const char *const names[] = {
@@ -211,10 +211,18 @@ mode_name_init(void)
 	};
 	char arguments[1024], line[160];
 	size_t size = sizeof(arguments);
+	bool stock_idle = false;
 
 	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0) {
+		char *state = NULL;
 		arguments[sizeof(arguments) - 1] = '\0';
 		trace = strstr(arguments, "bl_trace=1") != NULL;
+		for (char *arg = strtok_r(arguments, " \t", &state); arg; arg = strtok_r(NULL, " \t", &state)) {
+			if (strcmp(arg, "bl_idle=1") == 0) {
+				stock_idle = true;
+				break;
+			}
+		}
 	}
 	for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]) && mode_name == NULL; i++) {
 		mode_name = (mode_name_fn)dlsym(RTLD_DEFAULT, names[i]);
@@ -226,6 +234,7 @@ mode_name_init(void)
 	if (mode_name == NULL) {
 		say("hakios: SpringBoard: no function that names a display mode: the panel does not follow them\n");
 	}
+	return stock_idle;
 }
 
 static double
@@ -262,8 +271,11 @@ backlight_init(void)
 	Method done;
 	char types[32] = "?", done_types[32] = "?", line[256];
 
-	idle_timer_init();
-	mode_name_init();
+	if (mode_name_init()) {
+		say("hakios: SpringBoard: stock display idle timeout enabled\n");
+	} else {
+		idle_timer_init();
+	}
 	complete_sel = sel_registerName("didCompleteTransitionToDisplayMode:withError:");
 	done = interface ? class_getInstanceMethod(interface, complete_sel) : NULL;
 	if (m == NULL || done == NULL) {

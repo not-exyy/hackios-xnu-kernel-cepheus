@@ -1,0 +1,1008 @@
+--- a/drivers/board/mic.c
++++ b/drivers/board/mic.c
+@@ -1252,7 +1252,8 @@
+ #define AFE_PORT_CMD_SET_PARAM_V2               0x000100efu
+ #define AFE_MODULE_AUDIO_DEV_INTERFACE          0x0001020cu
+ #define AFE_PARAM_ID_CODEC_DMA_CONFIG           0x000102b8u
+-#define MIC_PORT                                0xb037          /* TX_CDC_DMA_TX_3 */
++static bool tavil;
++#define MIC_PORT                       (tavil ? 0x4001 : 0xb037) /* SLIMBUS_0_TX or TX_CDC_DMA_TX_3 */
+ #define ADM_CMD_DEVICE_OPEN_V5                  0x00010326u
+ #define ADM_CMDRSP_DEVICE_OPEN_V5               0x00010329u
+ #define ADM_CMD_DEVICE_CLOSE_V5                 0x00010327u
+@@ -1299,15 +1300,15 @@
+ 		if (length < 24 || payload[0] != 0) {
+ 			OSIncrementAtomic((volatile SInt32 *)&read_errors);
+ 		}
+-		read_sizes[token & 0x3fffffff] = length >= 24 ? payload[4] : 0;
++		read_sizes[token & 0x3fffffff] = length >= 24 && payload[0] == 0 ? payload[4] : 0;
+ 		OSIncrementAtomic((volatile SInt32 *)&reads_done);
+ 		OSBitOrAtomic(1u << (token & 31), &read_ready);
+ 		return true;
+ 	}
+ 	if (opcode == APR_BASIC_RSP_RESULT) {
+ 		OSIncrementAtomic((volatile SInt32 *)&read_errors);
+-		OSBitOrAtomic(1u << (token & 31), &read_ready);
+ 		read_sizes[token & 0x3fffffff] = 0;
++		OSBitOrAtomic(1u << (token & 31), &read_ready);
+ 		return true;
+ 	}
+ 	return false;
+@@ -1473,7 +1474,7 @@
+ 		mic_copp_open = false;
+ 	}
+ 	if (mic_port_on) {
+-		(void)command("the port 0xb037, stopped", APR_SVC_AFE, AFE_PORT_CMD_DEVICE_STOP, stop, sizeof(stop), 0, NULL);
++		(void)command(tavil ? "SLIMBUS_0_TX stopped" : "the port 0xb037, stopped", APR_SVC_AFE, AFE_PORT_CMD_DEVICE_STOP, stop, sizeof(stop), 0, NULL);
+ 		mic_port_on = false;
+ 	}
+ 	if (mic_mapped) {
+@@ -1485,9 +1486,676 @@
+ 	if (memory_taken) {
+ 		darwin_audio_dsp_memory_put();
+ 		memory_taken = false;
++	}
++}
++
++/*
++ * Mi 9 (cepheus) only. The Android WCD driver binds tavil-slim-pgd on
++ * 171c0000.slim. The AP is a satellite on NGD 1, the DSP is bus master.
++ * Transport layout: Xiaomi cepheus-q-oss drivers/slimbus/slim-msm{,-ngd}.c.
++ * Use PIO for control only. Audio samples travel through the ADSP, not BAM
++ * pipes in this driver. Never touch the controller before both QMI replies.
++ */
++#include <sys/board/qrtr.h>
++extern const struct darwin_qrtr_ops *darwin_adsp_qrtr(void);
++
++#define TAVIL_BUS       0x171c0000u
++#define TAVIL_GPIO      0x03d8f000u    /* TLMM tile 0x03d00000, GPIO143 */
++#define TAVIL_QMI       0x301u
++#define NGD_SENT        0x80000000u
++#define NGD_RX          0x40000000u
++#define NGD_ERRORS      0x2e000000u
++
++static struct {
++	const struct darwin_qrtr_ops *ops;
++	struct darwin_qrtr_port *client;
++	uint64_t server;
++	uint32_t expected, result;
++	uint16_t seq;
++	uint8_t tid, pgd, ifd;
++	vm_offset_t bus, ngd, gpio;
++	uint32_t cfg, irq, reset_cfg, reset_io;
++	bool power, owned, reset;
++} tv;
++
++static void
++tavil_server(__unused void *ctx, bool arrived, uint32_t service, uint32_t version, uint32_t instance,
++    uint32_t node, uint32_t port)
++{
++	if (service == TAVIL_QMI && version == 1 && instance == 0) {
++		uint64_t address = (uint64_t)node << 32 | port;
++		__atomic_store_n(&tv.server, arrived ? address : 0, __ATOMIC_RELEASE);
++	}
++}
++
++static void
++tavil_reply(__unused void *ctx, uint32_t node, uint32_t port, const void *data, size_t length)
++{
++	const uint8_t *p = data;
++	uint32_t pair;
++	if (length != 14 || p[0] != 2 || p[5] != 7 || p[6] != 0 || p[7] != 2 || p[8] != 4 || p[9] != 0 ||
++	    __atomic_load_n(&tv.server, __ATOMIC_ACQUIRE) != ((uint64_t)node << 32 | port)) {
++		return;
++	}
++	memcpy(&pair, p + 1, 4);
++	if (pair == __atomic_load_n(&tv.expected, __ATOMIC_ACQUIRE)) {
++		uint32_t result;
++		memcpy(&result, p + 10, 4);
++		__atomic_store_n(&tv.result, result, __ATOMIC_RELEASE);
++	}
++}
++
++/* QMI v1 SELECT_INSTANCE(0, ADSP master) and POWER(active/inactive). */
++static bool
++tavil_qmi(uint8_t command_id, uint8_t value)
++{
++	uint64_t server = __atomic_load_n(&tv.server, __ATOMIC_ACQUIRE);
++	uint8_t length = command_id == 0x20 ? 14 : 7;
++	uint16_t seq = ++tv.seq;
++	uint8_t request[] = { 0, (uint8_t)seq, (uint8_t)(seq >> 8), command_id, 0, length, 0,
++	                      1, 4, 0, value, 0, 0, 0, 0x10, 4, 0, 2, 0, 0, 0 };
++	__atomic_store_n(&tv.result, UINT32_MAX, __ATOMIC_RELEASE);
++	__atomic_store_n(&tv.expected, (uint32_t)command_id << 16 | seq, __ATOMIC_RELEASE);
++	if (!server || tv.ops->send(tv.client, (uint32_t)(server >> 32), (uint32_t)server, request, length + 7) != 0) {
++		say("mic: Tavil QMI %#x send failed\n", command_id);
++		return false;
++	}
++	for (unsigned i = 0; i < 1000; i++) {
++		uint32_t result = __atomic_load_n(&tv.result, __ATOMIC_ACQUIRE);
++		if (result != UINT32_MAX) {
++			say("mic: Tavil QMI %#x value %u result %#x\n", command_id, value, result);
++			return result == 0;
++		}
++		sleep_ms(1);
++	}
++	say("mic: Tavil QMI %#x timeout\n", command_id);
++	return false;
++}
++
++static bool
++tavil_power_on(void)
++{
++	tv.ops = darwin_adsp_qrtr();
++	if (!tv.ops || !(tv.client = tv.ops->open(tavil_reply, tavil_server, NULL)) ||
++	    tv.ops->lookup(tv.client, TAVIL_QMI, 1, 0) != 0) {
++		say("mic: Tavil needs the ADSP QRTR router\n");
++		return false;
++	}
++	for (unsigned i = 0; i < 1500 && !__atomic_load_n(&tv.server, __ATOMIC_ACQUIRE); i++) {
++		sleep_ms(1);
++	}
++	uint64_t server = __atomic_load_n(&tv.server, __ATOMIC_ACQUIRE);
++	say("mic: Tavil SLIMbus QMI service 769 at %u:%u\n", (uint32_t)(server >> 32), (uint32_t)server);
++	if (!tavil_qmi(0x20, 0)) {
++		return false;
++	}
++	tv.power = true;
++	return tavil_qmi(0x21, 2);
++}
++
++static bool
++tavil_send(uint8_t type, uint8_t mc, uint8_t address, const uint8_t *payload, unsigned count)
++{
++	uint32_t words[8] = { 0 };
++	if (count > 28) {
++		return false;
++	}
++	words[0] = (uint32_t)address << 16 | (uint32_t)mc << 8 | (uint32_t)type << 5 | (count + 3);
++	memcpy((uint8_t *)words + 3, payload, count);
++	for (unsigned i = 0; i < count + 3; i += 4) {
++		wr(tv.ngd + 0x30 + i, words[i >> 2]);
++	}
++	uint64_t until = now_us() + 50000;
++	do {
++		uint32_t status = rd(tv.ngd + 0x14);
++		if (status & (NGD_SENT | NGD_ERRORS)) {
++			wr(tv.ngd + 0x18, status & (NGD_SENT | NGD_ERRORS));
++			if (!(status & NGD_ERRORS)) {
++				return true;
++			}
++			say("mic: Tavil NGD send %#x errors %#x\n", mc, status);
++			return false;
++		}
++		sleep_us(20);
++	} while (now_us() < until);
++	say("mic: Tavil NGD send %#x timeout status %#x irq %#x\n", mc, rd(tv.ngd + 4), rd(tv.ngd + 0x14));
++	return false;
++}
++
++static bool
++tavil_receive(uint8_t type, uint8_t mc, uint8_t tid, unsigned minimum, uint8_t *msg, uint32_t timeout_us)
++{
++	uint64_t until = now_us() + timeout_us;
++	do {
++		uint32_t status = rd(tv.ngd + 0x14);
++		if (status & NGD_ERRORS) {
++			say("mic: Tavil NGD receive %#x errors %#x\n", mc, status);
++			return false;
++		}
++		if (status & NGD_RX) {
++			uint32_t words[8] = { rd(tv.ngd + 0x70) };
++			unsigned len = words[0] & 31;
++			for (unsigned i = 4; i < len; i += 4) {
++				words[i >> 2] = rd(tv.ngd + 0x70 + i);
++			}
++			wr(tv.ngd + 0x18, NGD_RX);
++			memcpy(msg, words, 32);
++			if (len >= minimum && (msg[0] >> 5) == type && msg[1] == mc && (mc == 0 || msg[3] == tid)) {
++				return true;
++			}
++			note("mic: Tavil NGD ignored %#x while waiting for %#x TID %u\n", words[0], mc, tid);
++		} else {
++			sleep_us(50);
++		}
++	} while (now_us() < until);
++	say("mic: Tavil NGD receive %#x timeout status %#x irq %#x\n", mc, rd(tv.ngd + 4), rd(tv.ngd + 0x14));
++	return false;
++}
++
++static bool
++tavil_bus_on(void)
++{
++	uint8_t msg[32], caps[] = { 0xd9, 0xc5, 1, 1 };
++	if (!tavil_power_on()) {
++		return false;
++	}
++	if (!tv.bus) {
++		tv.bus = ml_io_map(TAVIL_BUS, 0x4000);
++	}
++	if (!tv.gpio) {
++		tv.gpio = ml_io_map(TAVIL_GPIO, 0x1000);
++	}
++	if (!tv.bus || !tv.gpio) {
++		return false;
++	}
++	uint32_t version = rd(tv.bus);
++	tv.ngd = tv.bus + ((version >> 16) ? 0x1000 : 0x800);
++	tv.cfg = rd(tv.ngd);
++	tv.irq = rd(tv.ngd + 0x10);
++	tv.reset_cfg = rd(tv.gpio);
++	tv.reset_io = rd(tv.gpio + 4);
++	say("mic: Tavil NGD version %#x cfg %#x status %#x irq %#x/%#x GPIO143 %#x/%#x\n",
++	    version, tv.cfg, rd(tv.ngd + 4), tv.irq, rd(tv.ngd + 0x14), tv.reset_cfg, tv.reset_io);
++	if (level == 1) {
++		return true;
+ 	}
++	if (tv.cfg != 0 || (tv.reset_cfg & 0x3c) != 0 || (rd(tv.ngd + 0x14) & NGD_ERRORS)) {
++		say("mic: Tavil NGD or reset pin busy, leaving it untouched\n");
++		return false;
++	}
++	tv.owned = true;
++	wr(tv.ngd + 0x10, NGD_SENT | NGD_RX | NGD_ERRORS);
++	wr(tv.ngd, 1);
++	if (!tavil_receive(6, 0, 0, 3, msg, 1000000) || !tavil_send(6, 1, 0xff, caps, sizeof(caps))) {
++		return false;
++	}
++	say("mic: Tavil NGD handshake status %#x\n", rd(tv.ngd + 4));
++	tv.reset = true;
++	wr(tv.gpio + 4, 0);
++	wr(tv.gpio, 0x200);
++	sleep_ms(2);
++	wr(tv.gpio, 0x2c1);
++	wr(tv.gpio + 4, 2);
++	sleep_ms(20);
++	if ((rd(tv.gpio) & 0x3ff) != 0x2c1 || !(rd(tv.gpio + 4) & 2)) {
++		say("mic: GPIO143 failed to release Tavil\n");
++		return false;
++	}
++	return true;
+ }
+ 
++static bool
++tavil_address(uint8_t device, uint8_t *address)
++{
++	uint8_t query[] = { 0, 0, device, 0x50, 0x02, 0x17, 0x02 }, msg[32];
++	for (unsigned i = 0; i < 20; i++) {
++		query[0] = ++tv.tid;
++		if (!tavil_send(2, 0x0d, 0xff, query, sizeof(query)) || !tavil_receive(6, 0x0e, tv.tid, 11, msg, 50000)) {
++			return false;
++		}
++		if (memcmp(query + 1, msg + 4, 6) == 0 && msg[10] != 0xff) {
++			*address = msg[10];
++			say("mic: Tavil %s address %#x\n", device ? "PGD" : "IFD", *address);
++			return true;
++		}
++		sleep_ms(5);
++	}
++	say("mic: Tavil device %u missing from SLIMbus\n", device);
++	return false;
++}
++
++static bool
++tavil_read(uint8_t address, uint16_t offset, uint8_t *value)
++{
++	uint16_t ec = (uint16_t)(0x8008u | (offset << 4));
++	uint8_t request[] = { ++tv.tid, (uint8_t)ec, (uint8_t)(ec >> 8) }, msg[32];
++	if (!tavil_send(0, 0x60, address, request, sizeof(request)) || !tavil_receive(0, 0x64, tv.tid, 5, msg, 50000)) {
++		return false;
++	}
++	*value = msg[4];
++	return true;
++}
++
++static bool
++tavil_probe(void)
++{
++	uint8_t id[4];
++	if (!tavil_bus_on()) {
++		return false;
++	}
++	if (level == 1) {
++		return true;
++	}
++	if (!tavil_address(1, &tv.pgd) || !tavil_address(0, &tv.ifd) || tv.pgd == tv.ifd) {
++		return false;
++	}
++	for (unsigned i = 0; i < 4; i++) {
++		if (!tavil_read(tv.pgd, (uint16_t)(0x21 + i), &id[i])) {
++			return false;
++		}
++	}
++	say("mic: Tavil ID %02x%02x:%02x%02x (expect 0108)\n", id[3], id[2], id[1], id[0]);
++	return id[3] == 1 && id[2] == 8;
++}
++
++static void
++tavil_bus_off(void)
++{
++	if (tv.reset) {
++		wr(tv.gpio + 4, 0);
++		wr(tv.gpio, tv.reset_cfg);
++		wr(tv.gpio + 4, tv.reset_io & 2);
++		tv.reset = false;
++	}
++	if (tv.owned) {
++		wr(tv.ngd, tv.cfg);
++		wr(tv.ngd + 0x10, tv.irq);
++		wr(tv.ngd + 0x18, rd(tv.ngd + 0x14) & (NGD_RX | NGD_ERRORS | NGD_SENT));
++		tv.owned = false;
++	}
++	if (tv.power) {
++		(void)tavil_qmi(0x21, 1);
++		tv.power = false;
++	}
++	if (tv.client) {
++		tv.ops->close(tv.client);
++		tv.client = NULL;
++		__atomic_store_n(&tv.server, 0, __ATOMIC_RELEASE);
++	}
++}
++
++/*
++ * The WCD934x uses the AP page selector at PGD 0x800. Its IFD registers
++ * have independent unpaged offsets. Change only requested bits and check
++ * the selection before changing any register on a new page.
++ */
++static int tavil_page = -1;
++
++static bool
++tavil_write(uint8_t address, uint16_t offset, uint8_t value)
++{
++	uint16_t ec = (uint16_t)(0x8008u | (offset << 4));
++	uint8_t update[] = { (uint8_t)ec, (uint8_t)(ec >> 8), value };
++
++	return tavil_send(0, 0x68, address, update, sizeof(update));
++}
++
++static bool
++tavil_bits(uint16_t reg, uint8_t mask, uint8_t value)
++{
++	uint8_t page = (uint8_t)(reg >> 8), offset = (uint8_t)reg;
++	uint8_t before = 0, after = 0;
++	if (!tv.reset || !offset) {
++		return false;
++	}
++	if (page != tavil_page) {
++		if (!tavil_write(tv.pgd, 0, page) || !tavil_read(tv.pgd, 0, &after) || after != page) {
++			say("mic: Tavil cannot select page %#x, read %#x\n", page, after);
++			tavil_page = -1;
++			return false;
++		}
++		tavil_page = page;
++	}
++	if (mask != 0xff && !tavil_read(tv.pgd, offset, &before)) {
++		return false;
++	}
++	uint8_t update = (before & ~mask) | (value & mask);
++	if (!tavil_write(tv.pgd, offset, update) || !tavil_read(tv.pgd, offset, &after)) {
++		return false;
++	}
++	if ((after ^ update) & mask) {
++		say("mic: Tavil %#x write %#x read %#x mask %#x\n", reg, update, after, mask);
++		return false;
++	}
++	return true;
++}
++
++#include "cmd_db.h"
++#include "rpmh.h"
++
++/* In the Mi 9 DT, Tavil's external reference is RPMH_LN_BB_CLK2.
++ * Resolve that single VRM resource through the live AOP descriptor,
++ * like the camera. Leave the shared BOB and UFS rails alone. */
++static vm_offset_t tavil_rsc;
++static uint32_t tavil_mclk_enable;
++static bool tavil_mclk_requested;
++
++static bool
++tavil_find_clock(void)
++{
++	const struct darwin_board *b = darwin_board();
++	if (b->rpmh.cmd_db != 0x85f20000 || b->rpmh.cmd_db_size != 0x20000 ||
++	    b->rpmh.rsc != 0x18220000 || b->rpmh.tcs_offset != 0xd00) {
++		return false;
++	}
++	vm_offset_t descriptor = ml_io_map(0x0c3f0000, 0x1000);
++	if (!descriptor) {
++		return false;
++	}
++	uint32_t phys = rd(descriptor + 0xc), size = rd(descriptor + 0x10);
++	if (phys < b->rpmh.cmd_db || phys % __alignof__(struct cmd_db_header) ||
++	    size < sizeof(struct cmd_db_header) || (uint64_t)phys + size > (uint64_t)b->rpmh.cmd_db + b->rpmh.cmd_db_size) {
++		return false;
++	}
++	vm_offset_t base = ml_io_map_wcomb(b->rpmh.cmd_db, b->rpmh.cmd_db_size);
++	if (!base) {
++		return false;
++	}
++	const struct cmd_db_header *db = (const struct cmd_db_header *)(base + (phys - b->rpmh.cmd_db));
++	for (unsigned s = 0; s < CMD_DB_SLAVES; s++) {
++		if (db->slave[s].id == CMD_DB_VRM && db->slave[s].header_offset % __alignof__(struct cmd_db_entry)) {
++			return false;
++		}
++	}
++	const struct cmd_db_entry *entry = darwin_cmd_db_find(db, size, "lnbclka2", CMD_DB_VRM, NULL);
++	if (!entry || (entry->address >> 16) != CMD_DB_VRM || (entry->address & 0xf)) {
++		return false;
++	}
++	tavil_rsc = ml_io_map(b->rpmh.rsc, 0x10000);
++	if (!tavil_rsc) {
++		return false;
++	}
++	tavil_mclk_enable = entry->address + 4;
++	return true;
++}
++
++static bool
++tavil_clock(bool on)
++{
++	uint32_t value = on ? 1 : 0;
++	if (!tavil_mclk_enable && !tavil_find_clock()) {
++		say("mic: Tavil lnbclka2 missing from RPMh database\n");
++		return false;
++	}
++	darwin_rpmh_lock();
++	const char *error = darwin_rpmh_send_rsc(tavil_rsc, darwin_board()->rpmh.tcs_offset, &tavil_mclk_enable, &value, 1);
++	darwin_rpmh_unlock();
++	tavil_mclk_requested = on;
++	say("mic: Tavil lnbclka2 %#x = %u: %s\n", tavil_mclk_enable, value, error ? error : "ok");
++	return error == NULL;
++}
++
++/* Cepheus "main-mic" in mixer_paths_tavil.xml. One reset WCD934x,
++ * identified on the PGD, with the external MCLK source held by the owner.
++ * Register definitions and sequencing from SM8150 techpack/audio/asoc/codecs
++ * (wcd9xxx-rst.c, wcd9xxx-resmgr-v2.c, wcd934x/wcd934x.c). */
++struct tavil_codec_step {
++	uint16_t reg;
++	uint8_t mask, value;
++	uint16_t wait_us;
++};
++static bool tavil_codec_on;
++
++static bool
++tavil_codec_apply(const struct tavil_codec_step *step, size_t count)
++{
++	for (size_t i = 0; i < count; i++) {
++		if (!tavil_bits(step[i].reg, step[i].mask, step[i].value)) {
++			say("mic: Tavil codec stopped at register %#x\n", (unsigned)step[i].reg);
++			return false;
++		}
++		if (step[i].wait_us) {
++			sleep_us(step[i].wait_us);
++		}
++	}
++	return true;
++}
++
++static bool
++tavil_codec_enable(void)
++{
++	static const struct tavil_codec_step start[] = {
++		/* Analog reset release, SIDO VOUT settling, digital core. */
++		{ 0x0009, 0x07, 0x01, 0 },
++		{ 0x071b, 0xff, 0x19, 0 },
++		{ 0x071c, 0xff, 0x15, 1000 },
++		{ 0x0011, 0x07, 0x05, 0 },
++		{ 0x0011, 0x07, 0x07, 0 },
++		{ 0x0009, 0x07, 0x03, 0 },
++		{ 0x0009, 0x07, 0x07, 0 },
++		{ 0x0011, 0x07, 0x03, 0 },
++		/* 9.6 MHz per tavil_codec in cepheus.dts, SVS and master bias. */
++		{ 0x0003, 0x07, 0x05, 0 },
++		{ 0x0629, 0xff, 0x75, 0 },
++		{ 0x0202, 0x01, 0x01, 0 },
++		{ 0x0601, 0x80, 0x80, 0 },
++		{ 0x0601, 0x40, 0x40, 1000 },
++		{ 0x0601, 0x40, 0x00, 0 },
++		{ 0x0601, 0x20, 0x00, 0 },
++		/* MCLK buffer, divider, frame counter, clock gates. */
++		{ 0x0711, 0x80, 0x80, 0 },
++		{ 0x0711, 0x30, 0x10, 0 },
++		{ 0x0711, 0x02, 0x00, 0 },
++		{ 0x0711, 0x01, 0x01, 0 },
++		{ 0x0711, 0x02, 0x00, 0 },
++		{ 0x0d42, 0x01, 0x01, 0 },
++		{ 0x0d41, 0x01, 0x01, 0 },
++		{ 0x0002, 0x03, 0x00, 10 },
++		/* Switch the SIDO reference to RCO/BG in stages. */
++		{ 0x0603, 0x80, 0x80, 100 },
++		{ 0x0606, 0x02, 0x02, 100 },
++		{ 0x0606, 0x01, 0x01, 100 },
++		{ 0x0606, 0x04, 0x04, 100 },
++		/* Only the capture-related defaults and MIC BIAS3. */
++		{ 0x0d82, 0x03, 0x03, 0 },
++		{ 0x0002, 0x08, 0x00, 0 },
++		{ 0x0a83, 0x01, 0x00, 0 },
++		{ 0x0671, 0xff, 0xfa, 0 },
++		{ 0x0625, 0x3f, (2700 - 1000) / 50, 0 },
++		{ 0x0625, 0xc0, 0x40, 1000 },
++		/* AMIC3 through ADC3 (volume 8, default power), with its
++		 * front end held by bit 6 in the adjacent AMIC4 register. */
++		{ 0x0610, 0x7f, 0x28, 0 },
++		{ 0x0611, 0x40, 0x40, 0 },
++		{ 0x0610, 0x80, 0x80, 0 },
++		{ 0x0d27, 0x07, 0x03, 0 }, /* AMIC MUX5 = ADC3 */
++		{ 0x0a82, 0x86, 0x00, 0 }, /* analog, default DEC power */
++		{ 0x0d20, 0x0c, 0x04, 0 }, /* ADC MUX5 = AMIC */
++		{ 0x0d3b, 0x0c, 0x08, 0 }, /* CDC_IF TX5 = DEC5 */
++		{ 0x0d31, 0x1f, 0x06, 0 }, /* IIR0 INP0 = DEC5 */
++		/* DEC5 at 48 kHz, muted before enabling the path. */
++		{ 0x0a81, 0x1f, 0x14, 0 },
++		{ 0x0a81, 0x20, 0x20, 0 },
++		{ 0x0a82, 0x60, 0x40, 0 }, /* transient 150 Hz HPF */
++		{ 0x0a89, 0x02, 0x02, 1000 },
++		{ 0x0a89, 0x02, 0x00, 0 },
++		{ 0x0a84, 0xff, 0x00, 0 }, /* DEC5 Volume 84 maps to 0 dB */
++	};
++	if (tavil_codec_on || !tavil_codec_apply(start, sizeof(start) / sizeof(start[0]))) {
++		return false;
++	}
++	tavil_codec_on = true;
++	say("mic: Tavil MICB3 2700 mV ADC3 -> DEC5 -> SLIM TX5 48 kHz muted\n");
++	return true;
++}
++
++static bool
++tavil_codec_unmute(void)
++{
++	return tavil_codec_on && tavil_bits(0x0a81, 0x10, 0x00);
++}
++
++/* At 300 ms release the ADC hold and return the HPF to its reset
++ * frequency (4 Hz). Pulse GO for at least one frame clock cycle. */
++static bool
++tavil_codec_settled(void)
++{
++	if (!tavil_codec_on || !tavil_bits(0x0611, 0x40, 0x00) ||
++	    !tavil_bits(0x0a82, 0x60, 0x00) || !tavil_bits(0x0a89, 0x02, 0x02)) {
++		return false;
++	}
++	sleep_us(1000);
++	return tavil_bits(0x0a89, 0x02, 0x00);
++}
++
++/* Call after closing the audio ports, before the unconditional GPIO
++ * reset. If a transaction fails, leave recovery to that reset. */
++static void
++tavil_codec_disable(void)
++{
++	static const struct tavil_codec_step stop[] = {
++		{ 0x0a81, 0x10, 0x10, 0 },
++		{ 0x0a81, 0x20, 0x00, 0 },
++		{ 0x0610, 0x80, 0x00, 0 },
++		{ 0x0611, 0x40, 0x00, 0 },
++		{ 0x0625, 0xc0, 0x00, 0 },
++		{ 0x0711, 0x81, 0x00, 0 },
++		{ 0x0606, 0x04, 0x00, 100 },
++		{ 0x0606, 0x03, 0x00, 100 },
++		{ 0x0603, 0x80, 0x00, 100 },
++		{ 0x0601, 0xa0, 0x00, 0 },
++		{ 0x0202, 0x01, 0x00, 0 },
++		{ 0x0011, 0x07, 0x04, 0 },
++	};
++	if (tavil_codec_on) {
++		tavil_codec_on = false;
++		(void)tavil_codec_apply(stop, sizeof(stop) / sizeof(stop[0]));
++	}
++}
++
++/*
++ * main-mic in the Xiaomi mixer: ADC3 -> DEC5 -> SLIM TX5.
++ * In sm8150.c the shared TX slots start at 128. Port 5 is channel
++ * 133. The DSP connects its own side on AFE SLIMBUS_0_TX (0x4001).
++ */
++#define TAVIL_TX5       133
++static bool tavil_connected, tavil_defined, tavil_configured;
++
++static bool
++tavil_command(uint8_t mc, uint8_t *command_data, unsigned length, unsigned tid_index)
++{
++	uint8_t reply[32];
++	command_data[tid_index] = ++tv.tid;
++	if (!tavil_send(2, mc, 0xff, command_data, length) ||
++	    !tavil_receive(6, 0x25, tv.tid, 5, reply, 50000)) {
++		say("mic: Tavil NGD command %#x missing ACK\n", mc);
++		return false;
++	}
++	if (!(reply[4] & 0x20)) {
++		say("mic: Tavil NGD command %#x rejected %#x\n", mc, reply[4]);
++		return false;
++	}
++	return true;
++}
++
++static bool
++tavil_commit(void)
++{
++	uint8_t commit[] = { 0, tv.pgd };
++	return tavil_command(0x24, commit, sizeof(commit), 0);
++}
++
++static bool
++tavil_channel_on(void)
++{
++	/* TX auto-recovery, channel mask (bit 5), port on / 12-byte watermark. */
++	if (!tavil_write(tv.ifd, 0x1f5, 2) || !tavil_write(tv.ifd, 0x114, 0x20) ||
++	    !tavil_write(tv.ifd, 0x115, 0) || !tavil_write(tv.ifd, 0x055, 5)) {
++		return false;
++	}
++	uint8_t connect[] = { tv.pgd, 5, TAVIL_TX5, 0 };
++	/* 48 kHz = 4000 * 3 * 2^2. Four 4-bit slots per sample,
++	 * coefficient 3, hard isochronous, exact presence rate 0x83. */
++	uint8_t activate[] = { tv.pgd & 31, 0x24, 0x20, 0x83, 0, TAVIL_TX5 };
++	tavil_connected = true;
++	if (!tavil_command(0x2c, connect, sizeof(connect), 3)) {
++		return false;
++	}
++	tavil_defined = true;
++	if (!tavil_command(0x21, activate, sizeof(activate), 4) || !tavil_commit()) {
++		return false;
++	}
++	say("mic: Tavil SLIM TX5 active on shared channel %u\n", TAVIL_TX5);
++	return true;
++}
++
++static void
++tavil_channel_off(void)
++{
++	if (tavil_defined) {
++		uint8_t remove[] = { (tv.pgd & 31) | 0x80, 0, TAVIL_TX5 };
++		if (tavil_command(0x23, remove, sizeof(remove), 1)) {
++			(void)tavil_commit();
++		}
++		tavil_defined = false;
++	}
++	if (tavil_connected) {
++		uint8_t disconnect[] = { tv.pgd, 5, 0 };
++		(void)tavil_command(0x2e, disconnect, sizeof(disconnect), 2);
++		(void)tavil_write(tv.ifd, 0x55, 0);
++		tavil_connected = false;
++	}
++}
++
++static bool
++tavil_afe_on(void)
++{
++	/* Tavil PGD elemental address 00:01:50:02:17:02, ports TX0/RX16. */
++	struct {
++		uint32_t version, low, high;
++		uint16_t tx, rx;
++	} __attribute__((packed)) slave = { 1, 0x02500100, 0x0217, 0, 16 };
++	struct {
++		uint32_t version;
++		uint16_t bus, bits, format, channels;
++		uint8_t map[8];
++		uint32_t rate;
++	} __attribute__((packed)) config = { 1, 0, 16, 0, 1, { TAVIL_TX5 }, MIC_RATE };
++	uint16_t start[2] = { MIC_PORT, 0 };
++
++	if (!tavil_configured) {
++		if (!afe_service_param("the Tavil SLIMbus slave", 0x10234, 0x10235, &slave, sizeof(slave))) {
++			return false;
++		}
++		tavil_configured = true;
++	}
++	if (!dsp_path_on() || !afe_port_param(AFE_MODULE_AUDIO_DEV_INTERFACE, 0x10212, &config, sizeof(config),
++	    "SLIMBUS_0_TX (0x4001): channel 133 at 48 kHz, 16 bits")) {
++		return false;
++	}
++	mic_port_on = true;
++	return command("SLIMBUS_0_TX started", APR_SVC_AFE, AFE_PORT_CMD_DEVICE_START, start, sizeof(start), 0, NULL);
++}
++
++static bool
++tavil_start(void)
++{
++	tavil_page = -1;
++	return tavil_probe() && tavil_clock(true) && tavil_codec_enable() && tavil_channel_on() && tavil_afe_on();
++}
++
++static void
++tavil_stop(void)
++{
++	dsp_off();
++	tavil_channel_off();
++	tavil_codec_disable();
++	if (tavil_mclk_requested) {
++		(void)tavil_clock(false);
++	}
++	tavil_bus_off();
++}
++
+ /* ---- mic=4: the microphone for Darwin ------------------------------------------------------------------- */
+ 
+ /*
+@@ -1503,6 +2171,9 @@
+ #define RING_MOST               4800            /* 100 ms: more than this waiting, and the oldest is skipped */
+ 
+ static int16_t *ring;
++static uint64_t hal_frames, hal_nonzero;
++static unsigned hal_peak;
++static uint64_t hal_start;
+ static volatile uint64_t ring_written;          /* frames put into the ring since the device was made */
+ static uint64_t ring_read;                      /* frames taken from it (one reader: the audio server) */
+ static bool ring_primed;                        /* the reader is RING_KEEP behind; false after it ran dry */
+@@ -1551,6 +2222,19 @@
+ 		if (error != 0) {
+ 			return error;
+ 		}
++		if (tavil) {
++			uint64_t nonzero = 0;
++			unsigned peak = hal_peak;
++			for (uint64_t i = 0; i < n; i++) {
++				int sample = ring[at + i];
++				unsigned a = (unsigned)(sample < 0 ? -sample : sample);
++				nonzero += a != 0;
++				peak = a > peak ? a : peak;
++			}
++			hal_frames += n;
++			hal_nonzero += nonzero;
++			hal_peak = peak;
++		}
+ 		ring_read += n;
+ 		want -= n;
+ 		avail -= n;
+@@ -1563,6 +2247,12 @@
+ static int
+ mic_dev_open(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
+ {
++	if (tavil && !darwin_wants) {
++		hal_start = now_us();
++		hal_frames = hal_nonzero = hal_peak = 0;
++		ring_read = __atomic_load_n(&ring_written, __ATOMIC_ACQUIRE);
++		ring_primed = false;
++	}
+ 	darwin_wants = 1;
+ 	return 0;
+ }
+@@ -1571,6 +2261,10 @@
+ static int
+ mic_dev_close(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
+ {
++	if (tavil) {
++		say("mic: Tavil HAL closed elapsed_ms=%llu frames=%llu nonzero=%llu peak=%u skipped=%llu dry=%llu\n",
++		    (now_us() - hal_start) / 1000, hal_frames, hal_nonzero, hal_peak, ring_skipped, ring_dry);
++	}
+ 	darwin_wants = 0;
+ 	return 0;
+ }
+@@ -1626,10 +2320,16 @@
+ 		absolutetime_to_nanoseconds(mach_absolute_time() - began, &now);
+ 		elapsed_ms = now / NSEC_PER_MSEC;
+ 		if (!unmuted && elapsed_ms >= 200) {            /* TX_MACRO_AMIC_UNMUTE_DELAY_MS */
+-			unmuted = dec1_unmute();
++			unmuted = tavil ? tavil_codec_unmute() : dec1_unmute();
++			if (tavil && !unmuted) {
++				broken = true;
++			}
+ 		}
+ 		if (!settled && elapsed_ms >= 300) {            /* TX_MACRO_AMIC_HPF_DELAY_MS */
+-			settled = dec1_settled();
++			settled = tavil ? tavil_codec_settled() : dec1_settled();
++			if (tavil && !settled) {
++				broken = true;
++			}
+ 		}
+ 		/* (once in a run: Darwin's later recordings, mic=4, are not shaken again) */
+ 		if (tap == 1 && elapsed_ms >= 2000 && elapsed_ms < 3000) {
+@@ -1724,6 +2424,10 @@
+ 				db10 = tenths - (int)((32768 - r) * 60 / 16384);
+ 			}
+ 			seconds++;
++			if (tavil && for_darwin && (seconds <= 3 || seconds % 10 == 0)) {
++				say("mic: Tavil HAL sec=%u frames=%llu nonzero=%llu peak=%u skipped=%llu dry=%llu errors=%u\n",
++				    seconds, hal_frames, hal_nonzero, hal_peak, ring_skipped, ring_dry, read_errors);
++			}
+ 			if (!for_darwin || seconds <= 3 || seconds % 30 == 0) {
+ 				say("mic: second %u: %u frames (%u periods, %u empty), level %d.%d dBFS (rms %u), peak %u, mean %lld; "
+ 				    "reads %u, errors %u%s%s\n", seconds, frames, periods, empty, db10 / 10, db10 < 0 ? -db10 % 10 : db10 % 10,
+@@ -1746,6 +2450,10 @@
+ static void
+ undo(void)
+ {
++	if (tavil) {
++		tavil_stop();
++		return;
++	}
+ 	dsp_off();
+ 	dec1_off();
+ 	va_mic_off();
+@@ -1763,6 +2471,9 @@
+ static bool
+ path_up(void)
+ {
++	if (tavil) {
++		return tavil_start();
++	}
+ 	if (!clocks_on()) {
+ 		say("mic: the clocks were not all given: the blocks are not touched\n");
+ 		return false;
+@@ -1803,11 +2514,15 @@
+ 
+ 	ring = kalloc_data(RING_FRAMES * sizeof(int16_t), Z_WAITOK | Z_ZERO);
+ 	if (ring == NULL || major < 0 ||
+-	    devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "darwin-mic") == NULL) {
+-		say("mic: /dev/darwin-mic cannot be made\n");
++	    devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "%s", tavil ? "hakios-mic" : "darwin-mic") == NULL) {
++		say("mic: /dev/%s-mic cannot be made\n", tavil ? "hakios" : "darwin");
+ 		return;
+ 	}
+-	say("mic: THE MICROPHONE IS DARWIN'S (/dev/darwin-mic) from here on, until the run ends: it listens only while Darwin records\n");
++	if (tavil) {
++		say("mic: Tavil /dev/hakios-mic ready for HAL, 48000 Hz mono S16LE\n");
++	} else {
++		say("mic: THE MICROPHONE IS DARWIN'S (/dev/darwin-mic) from here on, until the run ends: it listens only while Darwin records\n");
++	}
+ 	while (!stopping) {
+ 		uint64_t began, ns;
+ 		bool failed, closed;
+@@ -1857,11 +2572,19 @@
+ static void
+ mic_thread(__unused void *parameter, __unused wait_result_t result)
+ {
+-	say("mic: level %u: %s\n", level, level == 1 ? "a look, after the LPASS's votes and clocks; nothing written to the codec" :
++	say("mic: level %u: %s\n", level, tavil ? "Mi 9 Tavil on SLIMbus NGD" : level == 1 ? "a look, after the LPASS's votes and clocks; nothing written to the codec" :
+ 	    level == 2 ? "the codec brought up to answer on SoundWire, nothing of it set; then all undone" :
+ 	    level == 3 ? "the main microphone, as Android records from it, listened to; then all undone" :
+ 	    "the main microphone for Darwin (/dev/darwin-mic), up while Darwin records");
+-	if (level == 4) {
++	if (tavil && level <= 2) {
++		lck_mtx_lock(&mic_lock);
++		if (!stopping) {
++			bool identified = tavil_probe();
++			say("mic: Tavil level %u %s\n", level, identified ? "done" : "STOPPED");
++			undo();
++		}
++		lck_mtx_unlock(&mic_lock);
++	} else if (level == 4) {
+ 		for_darwin();
+ 	} else {
+ 		lck_mtx_lock(&mic_lock);
+@@ -1896,23 +2619,33 @@
+ 	if (!PE_parse_boot_argn("mic", &level, sizeof(level)) || level == 0) {
+ 		return;
+ 	}
+-	if (!darwin_board_has(DARWIN_HAS_MIC_WCD938X)) {
++	const struct darwin_board *board = darwin_board();
++	tavil = board && strcmp(board->name, "cepheus") == 0 && strcmp(board->soc, "sm8150") == 0;
++	if (tavil) {
++		if (level > 4 || !darwin_board_has(DARWIN_HAS_ADSP) || board->pins.tlmm != 0x03000000 ||
++		    !board->pins.offsets || board->pins.offsets[143] != TAVIL_GPIO - board->pins.tlmm) {
++			say("mic: Tavil wiring or level unsupported, no hardware touched\n");
++			return;
++		}
++	} else if (!darwin_board_has(DARWIN_HAS_MIC_WCD938X)) {
+ 		/* the codec, its pins and its SoundWire wiring below are one phone's */
+ 		say("mic: disabled: this board's board.dts lists no \"mic-wcd938x\"\n");
+ 		level = 0;
+ 		return;
+ 	}
+-	if (darwin_board()->pins.tlmm == 0 || darwin_board()->lpass.tx_macro == 0) {
++	if (!tavil && (darwin_board()->pins.tlmm == 0 || darwin_board()->lpass.tx_macro == 0)) {
+ 		say("mic: disabled: the SoC file does not say where the pins and the audio subsystem's blocks are (pins { }, lpass { })\n");
+ 		level = 0;
+ 		return;
+ 	}
+-	if (!darwin_board()->mic.wired) {
++	if (!tavil && !darwin_board()->mic.wired) {
+ 		say("mic: disabled: the board file does not say which pin the codec's reset is on (mic { })\n");
+ 		level = 0;
+ 		return;
+ 	}
+-	blocks_from_board();
++	if (!tavil) {
++		blocks_from_board();
++	}
+ 	level = level > 4 ? 4 : level;
+ 	PE_parse_boot_argn("mic_secs", &mic_secs, sizeof(mic_secs));
+ 	PE_parse_boot_argn("mic_input", &smic_input, sizeof(smic_input));
+--- a/workbench/mic_driver_test.c
++++ b/workbench/mic_driver_test.c
+@@ -157,6 +157,11 @@
+ #include "board/mic.c"
+ #undef get
+ #undef printf
++
++const struct darwin_qrtr_ops *darwin_adsp_qrtr(void) { return NULL; }
++vm_offset_t ml_io_map_wcomb(vm_offset_t phys, vm_size_t size __unused) { return phys; }
++void darwin_rpmh_lock(void) {}
++void darwin_rpmh_unlock(void) {}
+ 
+ /* ---- the audio DSP: answers as a scenario tells it to, and what it was asked -------------------------- */
+ 
+@@ -1161,12 +1166,93 @@
+ 	CHECK(mic_dev_read(0, &uio, 0) == EFAULT && ring_read == RING_FRAMES, "the part before the end taken: %llu",
+ 	    (unsigned long long)ring_read);
+ 	CHECK(read_frames(380, RING_FRAMES, &in_order) == 380 && in_order, "the rest the next read's");
++}
++
++static int tavil_send_count;
++static int
++tavil_test_send(struct darwin_qrtr_port *port __unused, uint32_t node, uint32_t service_port, const void *packet, size_t length)
++{
++	const uint8_t *p = packet;
++	uint8_t n = ++tavil_send_count;
++	uint8_t select[] = { 0, 1, 0, 0x20, 0, 14, 0, 1, 4, 0, 0, 0, 0, 0, 0x10, 4, 0, 2, 0, 0, 0 };
++	uint8_t power[] = { 0, n, 0, 0x21, 0, 7, 0, 1, 4, 0, n == 3 ? 1 : 2, 0, 0, 0 };
++	CHECK(node == 5 && service_port == 12, "SLIM instance on ADSP");
++	if (n == 1) {
++		CHECK(length == sizeof(select) && memcmp(p, select, sizeof(select)) == 0, "QMI select");
++	} else {
++		CHECK(length == sizeof(power) && memcmp(p, power, sizeof(power)) == 0, "QMI power");
++	}
++	uint8_t reply[] = {2, n, 0, p[3], 0, 7, 0, 2, 4, 0, 0, 0, 0, 0};
++	tavil_reply(NULL, 4, 12, reply, sizeof(reply));
++	tavil_reply(NULL, 5, 12, reply, sizeof(reply)-1);
++	reply[1]++;
++	tavil_reply(NULL, 5, 12, reply, sizeof(reply));
++	CHECK(tv.result == UINT32_MAX, "ignore stale, truncated and out-of-order replies");
++	reply[1] = n;
++	if (n == 4) {
++		reply[10] = 1;
++		reply[12] = 2;
++	}
++	tavil_reply(NULL, 5, 12, reply, sizeof(reply));
++	return 0;
++}
++
++static void
++tavil_power_test(void)
++{
++	static const struct darwin_qrtr_ops fake = { .send = tavil_test_send };
++	tv.ops = &fake;
++	CHECK(!tavil_qmi(0x20, 0) && !tavil_send_count, "don't send before service");
++	tv.seq = 0;
++	tavil_server(NULL, true, 769, 1, 1, 5, 12);
++	CHECK(!tv.server, "ignore different instance");
++	tavil_server(NULL, true, 769, 1, 0, 5, 12);
++	CHECK(tavil_qmi(0x20, 0) && tavil_qmi(0x21, 2) && tavil_qmi(0x21, 1), "select, start, stop");
++	CHECK(!tavil_qmi(0x21, 2) && tv.result == 0x20001, "refusal");
++	tavil_server(NULL, false, 769, 1, 0, 5, 12);
++	CHECK(!tv.server && !tavil_qmi(0x21, 2), "don't send to stale service");
+ }
+ 
++static void
++tavil_hal_test(void)
++{
++	bool order;
++	tavil = true;
++	ring = heard;
++	hear(2 * RING_KEEP);
++	mic_dev_open(0, 0, 0, NULL);
++	CHECK(read_frames(480, 0, &order) == 0, "discard stale samples on input open");
++	static int16_t input[RING_KEEP] = { -32768, 0, -3, 5 };
++	ring_put(input, RING_KEEP);
++	CHECK(read_frames(480, 0, &order) == 480, "first block available");
++	CHECK(hal_frames == 480 && hal_nonzero == 3 && hal_peak == 32768, "count absolute peak, nonzero samples");
++	mic_dev_close(0, 0, 0, NULL);
++	mic_dev_open(0, 0, 0, NULL);
++	CHECK(!hal_frames && !hal_nonzero && !hal_peak && !ring_primed, "independent sessions");
++	CHECK(read_frames(480, 0, &order) == 0, "no cross-session samples");
++	mic_dev_close(0, 0, 0, NULL);
++}
++
++static void
++tavil_periods_test(void)
++{
++	uint32_t p[6] = {1, 0, 0, 0, MIC_PERIOD_BYTES, 0};
++	CHECK(mic_events(APR_SVC_ASM, MIC_STREAM_PORT, ASM_DATA_EVENT_READ_DONE_V2, READ_TOKEN, p, sizeof(p)), "failed read");
++	CHECK(read_errors == 1 && read_sizes[0] == 0, "ignore nonzero DSP status");
++	p[0] = 0;
++	CHECK(mic_events(APR_SVC_ASM, MIC_STREAM_PORT, ASM_DATA_EVENT_READ_DONE_V2, READ_TOKEN, p, sizeof(p)), "successful read");
++	CHECK(read_sizes[0] == MIC_PERIOD_BYTES, "valid period");
++	CHECK(mic_events(APR_SVC_ASM, MIC_STREAM_PORT, APR_BASIC_RSP_RESULT, READ_TOKEN, p, sizeof(p)), "error reply");
++	CHECK(!read_sizes[0] && read_errors == 2, "stale period discarded");
++}
++
+ int
+ main(int argc, char **argv)
+ {
+ 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
++		{ "tavil_power_test", tavil_power_test },
++		{ "tavil_hal_test", tavil_hal_test },
++		{ "tavil_periods_test", tavil_periods_test },
+ 		{ "nothing_after_the_run_ends", nothing_after_the_run_ends },
+ 		{ "the_socs_pins", the_socs_pins }, { "the_socs_hctl", the_socs_hctl },
+ 		{ "nothing_to_say_again", nothing_to_say_again }, { "the_run_said_again", the_run_said_again },

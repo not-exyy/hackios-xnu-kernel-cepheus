@@ -188,9 +188,23 @@ static void
 launchservices_settle(void)
 {
 	char now[128], kept[128], file[MAX_PATH];
-	const int have_now = read_line(IMAGE_ID, now, sizeof(now));
+	int have_now = read_line(IMAGE_ID, now, sizeof(now));
 	int fd;
 
+#ifdef HAKIOS_LS_OVERLAY_ID
+	/* A RAM overlay can change the applications lsd sees without changing the
+	 * System volume. Include the overlay's digest in the saved database key. */
+	if (have_now) {
+		static const char suffix[] = "+" HAKIOS_LS_OVERLAY_ID;
+		const size_t n = strlen(now);
+
+		if (sizeof(suffix) <= sizeof(now) - n) {
+			memcpy(now + n, suffix, sizeof(suffix));
+		} else {
+			have_now = 0;
+		}
+	}
+#endif
 	strcpy(file, ROOT "/" IMAGE_ID_KEPT);
 	if (ls_kept_count != 0 || ls_kept_lost != 0) {
 		const int same = have_now && read_line(file, kept, sizeof(kept)) && strcmp(now, kept) == 0;

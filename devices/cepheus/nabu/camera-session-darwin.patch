@@ -1,0 +1,422 @@
+--- a/drivers/board/camera.c
++++ b/drivers/board/camera.c
+@@ -82,6 +82,7 @@
+ #include <vm/memory_types.h>
+ #include <sys/systm.h>
+ #include <sys/conf.h>
++#include <sys/proc.h>
+ #include <sys/uio.h>
+ #include <miscfs/devfs/devfs.h>
+ #include <sys/board/audio.h>
+@@ -4210,6 +4211,28 @@
+  * taken away mid-copy and the kernel stopped on the cache maintenance of a page no longer there.
+  */
+ static uint32_t darwin_readers;
++/* One hardware worker. A normal loader return sets STOP before waiting so
++ * no read or sensor switch can race it into starting another session. */
++enum { SESSION_ACTIVE = 1u, SESSION_STOP = 2u };
++static unsigned session_state;
++static uint64_t session_id, session_at, session_full, session_partial, session_errors;
++static int session_reader;
++static uint64_t session_reader_full;
++
++static bool
++session_stopping(void)
++{
++	return (__atomic_load_n(&session_state, __ATOMIC_ACQUIRE) & SESSION_STOP) != 0;
++}
++
++static bool
++session_hardware_idle(void)
++{
++	return !darwin_streaming && !powered && !mclk_switched && !gdsc_switched && !reset_driven &&
++	    !supply_gpio_switched[0] && !supply_gpio_switched[2] && !csiphy_running && !csid_running && !ife_running &&
++	    !smmu_on && !smmu_match_taken && !pll_on && !rails_voted && !titan_levels.pending;
++}
++
+ static struct { uint32_t lines, gain, frame_lines; bool pending; uint32_t focus; bool focus_pending; } darwin_ask;
+ static struct { uint32_t lines, gain, frame_lines; uint64_t from; } darwin_now, darwin_next;
+ /*
+@@ -4395,6 +4418,11 @@
+ 	titan_down();
+ 	power_down();
+ 	ring_free();
++	if (cepheus_front()) {
++		say("camera: session %llu ended (%s) elapsed_ms=%llu done=%llu last_seq=%llu full=%llu partial=%llu errors=%llu "
++		    "late=%llu odd=%u idle=%u\n", session_id, why, darwin_ms() - session_at, darwin_frames_done, darwin_given,
++		    session_full, session_partial, session_errors, darwin_writes_late, darwin_odd_frames, session_hardware_idle());
++	}
+ 	say("camera: the frames for Darwin stopped (%s): %llu done, %llu given, %llu written over\n", why, darwin_frames_done, darwin_given,
+ 	    darwin_writes_late);
+ }
+@@ -4455,6 +4483,15 @@
+ 
+ 	darwin_frames_done = darwin_given = darwin_writes_late = 0;
+ 	darwin_odd_frames = 0;
++	if (cepheus_front()) {
++		session_id++;
++		session_at = darwin_ms();
++		session_full = session_partial = session_errors = session_reader_full = 0;
++		session_reader = -1;
++		say("camera: session %llu start source=%s sensor=%s mode=%u size=%ux%u settle=%u\n", session_id,
++		    darwin_source == SOURCE_SENSOR ? "sensor" : "pattern", hw->chip, darwin_mode_n,
++		    darwin_mode->width, darwin_mode->height, darwin_mode->settle);
++	}
+ 	if (!ring_alloc(RAW10_STRIDE(darwin_mode->width) * darwin_mode->height)) {
+ 		return false;
+ 	}
+@@ -4546,7 +4583,7 @@
+ 	darwin_streaming = true;
+ 	darwin_last_read = darwin_ms();
+ 	lck_mtx_unlock(&darwin_lock);
+-	while (!broken && darwin_open && darwin_switch_to == 0) {
++	while (!broken && !session_stopping() && darwin_open && darwin_switch_to == 0) {
+ 		uint32_t top, bus;
+ 		uint64_t now;
+ 
+@@ -4565,7 +4602,12 @@
+ 				give_up("no frame in its time");
+ 				break;
+ 			}
+-			if (now - darwin_last_read > IDLE_MS) {
++			/* A reader on another CPU may have published a later time
++			 * since this iteration sampled now. Never wrap the elapsed time. */
++			lck_mtx_lock(&darwin_lock);
++			uint64_t last_read = darwin_last_read;
++			lck_mtx_unlock(&darwin_lock);
++			if (now > last_read && now - last_read > IDLE_MS) {
+ 				break;
+ 			}
+ 			continue;
+@@ -4647,6 +4689,9 @@
+ 			uint32_t fsr = rd(smmu_context + SMMU_CB_FSR);
+ 
+ 			if (!healthy()) {
++				if (cepheus_front()) {
++					give_up("the sensor supply is no longer ready");
++				}
+ 				break;
+ 			}
+ 			if (fsr & SMMU_FSR_ALL) {
+@@ -4659,8 +4704,24 @@
+ 			}
+ 		}
+ 	}
+-	darwin_stop(broken ? "a fault" : !darwin_open ? "closed" : darwin_switch_to != 0 ? "another sensor asked for" : "nobody reads");
++	darwin_stop(broken ? "a fault" : session_stopping() ? "loader return" : !darwin_open ? "closed" :
++	    darwin_switch_to != 0 ? "another sensor asked for" : "nobody reads");
+ 	return true;
++}
++
++static bool
++run_camera_session(void)
++{
++	if (!cepheus_front()) {
++		return darwin_session();
++	}
++	unsigned idle = 0;
++	if (!__atomic_compare_exchange_n(&session_state, &idle, SESSION_ACTIVE, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
++		return true;    /* the loader has closed admission */
++	}
++	bool started = darwin_session();
++	__atomic_fetch_and(&session_state, ~SESSION_ACTIVE, __ATOMIC_RELEASE);
++	return started;
+ }
+ 
+ /*
+@@ -4827,10 +4888,13 @@
+ static int
+ camdev_open(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
+ {
+-	if (broken) {
++	lck_mtx_lock(&darwin_lock);
++	if (broken || session_stopping()) {
++		lck_mtx_unlock(&darwin_lock);
+ 		return EIO;
+ 	}
+ 	darwin_open = true;
++	lck_mtx_unlock(&darwin_lock);
+ 	return 0;
+ }
+ 
+@@ -4838,9 +4902,12 @@
+ static int
+ camdev_close(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
+ {
++	lck_mtx_lock(&darwin_lock);
+ 	darwin_open = false;
+ 	darwin_wanted = false;
++	lck_mtx_unlock(&darwin_lock);
+ 	wakeup(DARWIN_OPEN_CHANNEL);
++	wakeup(&darwin_frames_done);
+ 	return 0;
+ }
+ 
+@@ -4852,15 +4919,21 @@
+ 	int b = -1, error = 0;
+ 	vm_offset_t at;
+ 	uint32_t frame_bytes;
++	bool full = false, report = false;
++	uint64_t delivered = 0, reader_full = 0, id = 0, elapsed = 0;
+ 
+ 	lck_mtx_lock(&darwin_lock);
++	if (!darwin_open || session_stopping()) {
++		lck_mtx_unlock(&darwin_lock);
++		return EIO;
++	}
+ 	darwin_last_read = darwin_ms();
+ 	if (!darwin_streaming && !darwin_wanted) {
+ 		darwin_wanted = true;
+ 		wakeup(DARWIN_OPEN_CHANNEL);
+ 	}
+ 	for (;;) {
+-		if (broken) {
++		if (broken || !darwin_open || session_stopping()) {
+ 			lck_mtx_unlock(&darwin_lock);
+ 			return EIO;
+ 		}
+@@ -4932,6 +5005,7 @@
+ 		darwin_cache_flush(at, at + n);
+ 		t1 = mach_absolute_time();
+ 		error = uiomove((caddr_t)at, (int)n, uio);
++		full = error == 0 && n == frame_bytes;
+ 		t2 = mach_absolute_time();
+ 		if (f.sequence <= 3 || f.sequence % 300 == 0) {
+ 			uint64_t a, b;
+@@ -4947,10 +5021,34 @@
+ 		place[b].state = PLACE_READY;
+ 	}
+ 	darwin_last_read = darwin_ms();
++	if (!fake && cepheus_front()) {
++		if (error) {
++			session_errors++;
++		} else if (!full) {
++			session_partial++;
++		} else {
++			int pid = proc_selfpid();
++			if (pid != session_reader) {
++				session_reader = pid;
++				session_reader_full = 0;
++			}
++			delivered = ++session_full;
++			reader_full = ++session_reader_full;
++			report = reader_full == 1 || reader_full % 60 == 0;
++			id = session_id;
++			elapsed = darwin_last_read - session_at;
++		}
++	}
+ 	if (--darwin_readers == 0) {
+ 		wakeup(&darwin_readers);
+ 	}
+ 	lck_mtx_unlock(&darwin_lock);
++	if (report) {
++		char name[32] = { 0 };
++		proc_selfname(name, sizeof(name));
++		say("camera: session %llu client=%s pid=%d full=%llu client_full=%llu seq=%llu bytes=%u elapsed_ms=%llu\n",
++		    id, name, proc_selfpid(), delivered, reader_full, f.sequence, frame_bytes, elapsed);
++	}
+ 	return error;
+ }
+ 
+@@ -5000,6 +5098,9 @@
+ 	struct darwin_camera_command c;
+ 	int error;
+ 
++	if (session_stopping()) {
++		return EIO;
++	}
+ 	if (uio_resid(uio) < (user_ssize_t)sizeof(c)) {
+ 		return EINVAL;
+ 	}
+@@ -5181,16 +5282,16 @@
+ 		say("camera: /dev/darwin-camera: no frames in this run\n");
+ 		return;
+ 	}
+-	while (!broken) {
++	while (!broken && !session_stopping()) {
+ 		lck_mtx_lock(&darwin_lock);
+-		while (!broken && !(darwin_open && darwin_wanted) && darwin_switch_to == 0) {
++		while (!broken && !session_stopping() && !(darwin_open && darwin_wanted) && darwin_switch_to == 0) {
+ 			(void)msleep(DARWIN_OPEN_CHANNEL, &darwin_lock, PZERO, "darwin-camera-idle", NULL);
+ 		}
+ 		unsigned to = darwin_switch_to;
+ 
+ 		darwin_switch_to = 0;
+ 		lck_mtx_unlock(&darwin_lock);
+-		if (broken) {
++		if (broken || session_stopping()) {
+ 			break;
+ 		}
+ 		if (to != 0) {
+@@ -5217,7 +5318,7 @@
+ 		lck_mtx_unlock(&darwin_lock);
+ 		if (fake) {
+ 			fake_session();
+-		} else if (!darwin_session()) {
++		} else if (!run_camera_session()) {
+ 			/*
+ 			 * It did not start, with no fault, and everything is down again: back to the sensor and mode that
+ 			 * last started, if that was another. Else (the first session, or that one itself) given up as before.
+@@ -5434,15 +5535,51 @@
+ 	}
+ }
+ 
++/*
++ * Closing admission and claiming the hardware share one atomic word.
++ * The loader's timer or stop poll can wait for the worker. If it cannot
++ * drain (e.g. a user copy is stuck), defer native GPU reset to the path
++ * with the other cores stopped. Never tear hardware down from two cores.
++ */
++bool darwin_camera_stop(bool forced);
++
++bool
++darwin_camera_stop(bool forced)
++{
++	if (level != 5 || fake || !sm8150()) {
++		return true;
++	}
++	__atomic_fetch_or(&session_state, SESSION_STOP, __ATOMIC_ACQ_REL);
++	if (forced) {
++		darwin_camera_quiesce();
++		return true;
++	}
++	wakeup(DARWIN_OPEN_CHANNEL);
++	wakeup(&darwin_frames_done);
++	unsigned waited = 0;
++	while (waited < 2500 && (__atomic_load_n(&session_state, __ATOMIC_ACQUIRE) & SESSION_ACTIVE)) {
++		sleep_ms(10);
++		waited += 10;
++	}
++	bool drained = !(__atomic_load_n(&session_state, __ATOMIC_ACQUIRE) & SESSION_ACTIVE) && session_hardware_idle();
++	say("camera: loader stop drained=%u wait_ms=%u\n", drained, waited);
++	return drained;
++}
++
+ /* At the run's end and on a panic's way out: whatever was switched on, off. */
+ void
+ darwin_camera_quiesce(void)
+ {
+-	if (level < 2 || tlmm == 0) {
++	if (level < 2 || tlmm == 0 || leaving) {
+ 		return;
+ 	}
+ 	leaving = true;
+ 	broken = false;                 /* (one last time, whatever went before) */
++	if (level == 5 && cepheus_front() && reset_driven && pins_found) {
++		/* Interrupted CCI transactions cannot be resumed safely here. */
++		reset_pin(false);
++		darwin_sensor_on = false;
++	}
+ 	csiphy_down();
+ 	titan_down();
+ 	af_down();                      /* (the lens motor's supply vote too: it stayed on after the kernel had left) */
+--- a/arch/arm64/kernel/loader_return.c
++++ b/arch/arm64/kernel/loader_return.c
+@@ -71,6 +71,7 @@
+ extern void darwin_thermal_osm_restore(void);
+ extern void darwin_scmi_perf_quiesce(void);
+ extern void darwin_camera_quiesce(void);
++extern bool darwin_camera_stop(bool forced);
+ extern void darwin_mic_quiesce(void);
+ extern void darwin_bt_uart_quiesce(void);
+ extern void darwin_ufs_quiesce(void);
+@@ -621,6 +622,7 @@
+ 	darwin_bt_uart_quiesce();     /* Bluetooth enable low and its power/clock votes dropped */
+ 	darwin_ufs_quiesce();          /* this kernel's requests to the storage done, UEFI's list as it was, for the log */
+ 	darwin_buttons_quiesce();      /* restore the physical key inputs */
++	(void)darwin_camera_stop(true); /* cam=5 on cepheus, before an A640 reset that may not return */
+ 	darwin_adsp_quiesce();         /* power down the amplifier before a native GPU cold reset */
+ 	darwin_adreno_quiesce();       /* the GPU block, if it was started, has tables in memory that is about to be reused */
+ 	darwin_wifi_quiesce();         /* the Wi-Fi DSP, if it still runs (a panic), is not left to itself */
+@@ -755,8 +757,11 @@
+ 	if (!as_panic) {
+ 		darwin_thermal_osm_restore();   /* cancel touch windows before the final save */
+ 		darwin_var_save_on_return();   /* the data volume kept, while the system is still whole */
++		bool camera_idle = darwin_camera_stop(false);
+ 		darwin_adsp_stop();            /* stop the audio route before the native GPU may reset the phone */
+-		darwin_adreno_stop();          /* a GPU kept for the system is given back while there is a thread to wait in */
++		if (camera_idle) {
++			darwin_adreno_stop();
++		}                               /* else first stop other cores and quiesce the camera in loader_return */
+ 		darwin_wifi_stop();            /* and the Wi-Fi DSP, if it runs, shut down */
+ 		darwin_mpss_stop();            /* and the modem */
+ 	}
+@@ -849,8 +854,11 @@
+ 		}
+ 		darwin_thermal_osm_restore();   /* cancel touch windows before the final save */
+ 		darwin_var_save_on_return();
++		bool camera_idle = darwin_camera_stop(false);
+ 		darwin_adsp_stop();
+-		darwin_adreno_stop();
++		if (camera_idle) {
++			darwin_adreno_stop();
++		}
+ 		darwin_wifi_stop();
+ 		darwin_mpss_stop();
+ 		loader_return();
+--- a/workbench/camera_driver_test.c
++++ b/workbench/camera_driver_test.c
+@@ -808,7 +808,55 @@
+ 	CHECK(rail_vote("bobc1", true) && rail_vote("bobc1", false) && logged("the rail bobc1 is shared: left on"),
+ 	    "bobc1 voted on and left on: %s", log_text);
+ }
++
++/* A header alone, short payload and failed copy are not successful frame
++ * deliveries. Stop must close admission even with a stalled worker. */
++static void
++sm8150_delivery(void)
++{
++	static const struct ctab_mode mode = { .width = 64, .height = 48 };
++	uint8_t bytes[sizeof(struct darwin_camera_frame) + 80 * 48];
+ 
++	board = "cepheus";
++	level = 5;
++	CHECK(sensors_from_board(), "the board's sensors: %s", log_text);
++	select_sensor(0);
++	camdev_make();
++	CHECK(camdev_made && fake_dev_open(NODE, 0) == 0, "the camera node");
++	darwin_mode = &mode;
++	CHECK(ring_alloc(80 * 48), "the ring");
++	darwin_streaming = true;
++	session_at = darwin_ms();
++	place[0].state = PLACE_READY;
++	place[0].sequence = 1;
++	CHECK(fake_dev_read(NODE, bytes, sizeof(struct darwin_camera_frame)) == 0, "header");
++	place[0].sequence++;
++	CHECK(fake_dev_read(NODE, bytes, sizeof(bytes) - 1) == 0, "short frame");
++	place[0].sequence++;
++	fake_uiomove_fault_at = fake_uiomove_calls + 2;
++	CHECK(fake_dev_read(NODE, bytes, sizeof(bytes)) == EFAULT, "payload copy fault");
++	fake_uiomove_fault_at = 0;
++	CHECK(session_full == 0 && session_errors == 1 && session_partial == 2, "no complete read yet");
++	for (unsigned i = 0; i < 60; i++) {
++		place[0].sequence++;
++		CHECK(fake_dev_read(NODE, bytes, sizeof(bytes)) == 0, "full read %u", i);
++	}
++	CHECK(session_full == 60 && darwin_given == 63 && logged("client_full=60 seq=63 bytes=3840"), "deliveries: %s", log_text);
++	fake_pid++;
++	place[0].sequence++;
++	CHECK(fake_dev_read(NODE, bytes, sizeof(bytes)) == 0 && session_reader_full == 1 && session_full == 61,
++	    "a new reader: %s", log_text);
++	CHECK(fake_dev_close(NODE) == 0, "closed");
++	darwin_streaming = false;
++	ring_free();
++	fake_delay_divisor = 1000;
++	session_state = SESSION_ACTIVE;
++	CHECK(!darwin_camera_stop(false) && session_stopping(), "no second teardown while the worker is active");
++	session_state = SESSION_STOP;
++	CHECK(darwin_camera_stop(false) && fake_dev_open(NODE, 0) == EIO, "no restart after stop");
++	CHECK(run_camera_session() && !ring && !powered, "no worker hardware after stop");
++}
++
+ int
+ main(int argc, char **argv)
+ {
+@@ -816,6 +864,7 @@
+ 		{ "long_frame_asked", long_frame_asked }, { "smmu_found_not_taken", smmu_found_not_taken },
+ 		{ "two_switched_supplies", two_switched_supplies }, { "no_tables_no_frames", no_tables_no_frames },
+ 		{ "second_bus", second_bus }, { "sm8150_titan", sm8150_titan },
++		{ "sm8150_delivery", sm8150_delivery },
+ 	};
+ 
+ 	if (argc < 2) {

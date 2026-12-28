@@ -307,9 +307,27 @@ static struct i2c_gpio native_bus = { .sda = SDA, .scl = SCL };
 static struct ftm5_cepheus_slots slots;
 static bool pins_saved, stopping;
 static unsigned reports_logged;
+/* Allow a longer FIFO trace only in the physical-only GPU benchmark.
+ * Status packets also consume FIFO records. Keep the 16-record prefix
+ * and all other profiles unchanged. */
+static uint32_t
+ftm5_ui_trace_limit(uint32_t requested)
+{
+	uint32_t bench = 0, physical = 0;
+	if (requested <= 128) {
+		return requested;
+	}
+	if (PE_parse_boot_argn("a640_bench", &bench, sizeof(bench)) && bench == 1 &&
+	    PE_parse_boot_argn("a640_physical", &physical, sizeof(physical)) && physical == 1) {
+		return requested > 512 ? 512 : requested;
+	}
+	return 128;
+}
+
 static uint32_t fifo_trace_limit;
 static unsigned fifo_trace_early, fifo_trace_late;
 static uint64_t fifo_trace_after;
+extern uint64_t hakios_bench_fifo_after;
 static unsigned fifo_trace_status, fifo_trace_empty;
 static uint32_t fifo_poll_ms;
 static unsigned fifo_nonempty;
@@ -2549,6 +2567,11 @@ native_thread(__unused void *argument, __unused wait_result_t wait_result)
 			clock_interval_to_deadline(fifo_poll_ms, NSEC_PER_MSEC, &next_poll);
 		}
 		if (fifo_probe == 2) {
+			if (fifo_trace_limit == 512) {
+				__atomic_store_n(&hakios_bench_fifo_after, fifo_trace_after, __ATOMIC_RELEASE);
+				say("ftm5: extended ui limit=%u after_ticks=%llu\n",
+				    fifo_trace_limit, (unsigned long long)fifo_trace_after);
+			}
 			say("ftm5: Linux probe ready, SYS F1 verified, active scan; waiting for GPIO122 ms=%u\n",
 			    (unsigned)(now_us() / 1000));
 		} else if (fifo_cycle == 1) {
@@ -2643,6 +2666,8 @@ native_thread(__unused void *argument, __unused wait_result_t wait_result)
 			sleep_ms(8);
 		}
 	}
+	if (fifo_trace_limit == 512)
+		__atomic_store_n(&hakios_bench_fifo_after, 0, __ATOMIC_RELEASE);
 	if (pin_trace.live) { dump_pins(); }
 	if (pmic_trace.live) { dump_ldo1(); }
 	if (timing.live) { dump_timing(); }
@@ -2742,9 +2767,7 @@ hakios_ftm5_cepheus_init(void)
 	if (fifo_poll_ms && (fifo_poll_ms < 40 || fifo_poll_ms > 200)) {
 		fifo_poll_ms = 0;
 	}
-	if (fifo_trace_limit > 128) {
-		fifo_trace_limit = 128;
-	}
+	fifo_trace_limit = ftm5_ui_trace_limit(fifo_trace_limit);
 	if (fifo_trace_limit) {
 		clock_interval_to_deadline(90, NSEC_PER_SEC, &fifo_trace_after);
 	}

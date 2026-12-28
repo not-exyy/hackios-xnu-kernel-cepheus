@@ -1,27 +1,53 @@
-# HakiOS для Xiaomi Mi 9
+<img align="right" src="Documentation/assets/menu-1.png" width="220" alt="Emulated OpenPick menu with the portable iOS disk selected">
 
-Экспериментальный порт XNU (`xnu-12377.121.6`) на Xiaomi Mi 9 (`cepheus`, Snapdragon 855 / SM8150). На телефоне запускался SpringBoard из iOS 27.2.1 (`24B156`). Ядро и загрузчик стартуют из RAM, системный том в проверенной конфигурации читается с UFS.
+# iOS on the Xiaomi Mi 9
 
-| Каталог | Содержимое |
-| --- | --- |
-| [`kernel/`](kernel/) | Патчи и исходники HakiOS для сборки с открытым XNU |
-| [`arch/arm64/boot/`](arch/arm64/boot/) | Загрузчик XNU и RX2, сборка UEFI-образа |
-| [`devices/cepheus/`](devices/cepheus/) | Конфигурация Mi 9, патчи U-Boot и Mu-Silicium, сборка и статус порта |
-| [`drivers/`](drivers/) и [`components/`](components/) | Драйверы платы, IOKit, Metal и аудио |
-| [`darwin/`](darwin/), [`userland/`](userland/) | Инструменты сборки Darwin и открытая пользовательская среда |
-| [`tools/`](tools/), [`workbench/`](workbench/), [`Documentation/`](Documentation/) | Сборочные инструменты, хостовые тесты и документация |
+HakiOS runs iOS 27.2.1 on the Xiaomi Mi 9 (`cepheus`, Snapdragon 855, `xnu-12377.121.6`). On hardware, the boot menu started both Android 11 and iOS. The [preview](guide/English/picker.md) shows the portable theme rendered in an emulator.
 
-## Сборка
+## Language
 
-На хосте с Python 3.12+, `make`, Clang и `lld-link`:
+**English** · [Українська](guide/Ukrainian/README.md) · [Русский](guide/Russian/README.md)
 
-```sh
-make check
-LOADER_CFLAGS=-DHAKIOS_PERSIST_LOGS=0 make loader
-```
+## ⚠️ Before you start
 
-Сборка подхватывает `devices/cepheus/board.dts`. [Сборка XNU и требования к SDK](Documentation/building.md) описаны в документации HakiOS. Для запуска iOS нужны локальные файлы IPSW, образы разделов и прошивки самого Mi 9.
+> [!WARNING]
+> **Mi 9 (`cepheus`) only.** This experimental source tree has no general installer or recovery package. A boot image built for another phone can leave yours unable to start.
 
-## Основа и лицензии
+## What works
 
-Дерево ядра основано на [HakiOS common `e72c3edd61e1`](https://github.com/oosexgang/hakios-xnu-kernel/commit/e72c3edd61e1fde30a1588fabdfb6c00b97b861e). Лицензии и происхождение компонентов описаны в [NOTICE.md](NOTICE.md) и заголовках файлов.
+- **Interface** — Home Screen, lock screen, multitouch, brightness and Adreno 640 composition.
+- **Media** — speaker output, microphone capture and 720p video on three cameras in dedicated tests.
+- **Limits** — Wi-Fi, Bluetooth and cellular service are unavailable. Charging, sleep and data persistence need more testing.
+
+## Get started
+
+- [**📖 Read this first**](guide/English/important.md)
+- [**📊 Hardware status**](guide/English/status.md)
+- [**🛠 Build and test on a computer**](guide/English/building.md)
+- [**🎛 Use the boot menu**](guide/English/picker.md)
+- [**🔎 Check a running phone**](guide/English/verify.md)
+- [**📥 Installation**](guide/English/install.md)
+- [**🔄 Update**](guide/English/update.md)
+- [**🗑️ Uninstall and recovery**](guide/English/uninstall.md)
+- [**🔧 Troubleshooting**](guide/English/troubleshooting.md)
+
+<br clear="right">
+
+<details>
+<summary><b>For developers</b></summary>
+
+- [Mi 9 board support](devices/cepheus/)
+- [Driver sources and tests](devices/cepheus/nabu/README.md)
+- [Build OpenPick locally](devices/cepheus/picker/README.md)
+- [XNU build requirements](Documentation/building.md)
+- [Contributing](CONTRIBUTING.md)
+
+</details>
+
+## Credits and licences
+
+Based on [HakiOS](README.upstream.md) and Apple’s [open-source XNU](kernel/UPSTREAM). Driver adaptations from [iPadOS-nabu](https://github.com/hxfuxyy/iPadOS-nabu). The Mi 9 port uses [OpenPick](devices/cepheus/picker/README.md), [U-Boot](devices/cepheus/uboot/README.md), [arm64-opencore](https://github.com/shimoku74/arm64-opencore) and work from [Project Silicium](devices/cepheus/uefi-LICENSE). Each component retains its own licence.
+
+[APSL 2.0](LICENSES/other/APSL-2.0) · [MIT](LICENSES/preferred/MIT) · [GPL 2.0](devices/cepheus/uboot/gpl-2.0.txt) · [BSD 3-Clause](devices/cepheus/uboot/bsd-3-clause.txt) · [NOTICE](NOTICE.md)
+
+<sub>Independent project with no affiliation to Apple or Xiaomi. Proprietary iOS files, SDKs, phone firmware and partition backups are excluded.</sub>

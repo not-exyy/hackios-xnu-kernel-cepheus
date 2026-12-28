@@ -20,13 +20,17 @@ struct board_bt_controller {
 	int (*receive)(uint8_t *h4, unsigned room, unsigned wait_ms);
 	/* a receive that waits is to come back at once: bluetoothd has written something (NULL: receive is a poll) */
 	void (*kick)(void);
+	/* Optional transport metadata after the controller accepted its configuration. */
+	uint8_t address[6];
+	uint32_t baud, chip_id;
+	uint8_t firmware_loaded;
 };
 
 /* The Darwin side made, and a thread carrying packets for good: 0, or an errno (nothing is made then) */
 int board_bt_start(const struct board_bt_controller *controller);
 
 /* The service bluetoothd finds the controller by (iokit/Kernel/BoardBluetooth.cpp): 0, or an errno; and taken away */
-int board_bt_publish(void);
+int board_bt_publish(const uint8_t *selected, uint32_t baud);
 void board_bt_unpublish(void);
 
 /* boot-arg bt=N: a WCN6750 wired as the board's feature "bluetooth-wcn6750" says (board/bt_wcn6750.c); and at the run's

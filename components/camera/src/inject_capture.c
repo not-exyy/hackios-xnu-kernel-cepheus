@@ -36,8 +36,14 @@
  * (iOS 16.5 did all this in mediaserverd, by the addresses of the code it replaced:
  * userland/userland/src/inject_media.c.)
  */
+#include "camera_cepheus.h"
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreMedia/CoreMedia.h>
+#ifdef HAKIOS_CEPHEUS_VIDEO
+#include <VideoToolbox/VTVideoEncoderList.h>
+#include <pthread/qos.h>
+#include <time.h>
+#endif
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <mach-o/dyld.h>
@@ -74,6 +80,14 @@ say(const char *format, ...)
 		n = (int)sizeof(line) - 1;
 	}
 	if (n > 0) {
+#ifdef HAKIOS_CEPHEUS_CAMERA
+		int console = open("/dev/console", O_WRONLY | O_NOCTTY);
+		if (console >= 0) {
+			write(console, line, (size_t)n);
+			close(console);
+			return;
+		}
+#endif
 		write(2, line, (size_t)n);
 	}
 }
@@ -347,6 +361,16 @@ no_stabilization(__unused id self, __unused SEL selector)
 	return 0;
 }
 
+#ifdef HAKIOS_CEPHEUS_REAR_PAIR
+/* The two rear modes deliver already cropped buffers. There is no
+ * calibrated Apple ISP distortion map or cinematic motion processor. */
+static BOOL
+no_source_warp(__unused id self, __unused SEL selector)
+{
+	return NO;
+}
+#endif
+
 /*
  * The microphone, which the capture stack has none of here: a session's audio source node's start comes
  * back with 'nope' (the HAL's "no such thing"), and the graph took that for the whole session's error.
@@ -526,6 +550,262 @@ replace_class_method(const char *class_name, const char *selector, const char *t
 	return true;
 }
 
+#ifdef HAKIOS_CEPHEUS_VIDEO
+/* Enumerate the actual VideoToolbox registrations in cameracaptured. The
+ * N104 front preset defaults to avc1. Let the stock graph pick its codec. */
+static void
+video_encoder_list(void)
+{
+	void *vt = dlopen("/System/Library/Frameworks/VideoToolbox.framework/VideoToolbox", RTLD_NOW | RTLD_LOCAL);
+	if (!vt) return;
+	typeof(&VTCopyVideoEncoderList) list = dlsym(vt, "VTCopyVideoEncoderList");
+	CFStringRef *type = dlsym(vt, "kVTVideoEncoderList_CodecType");
+	CFStringRef *name = dlsym(vt, "kVTVideoEncoderList_EncoderID");
+	CFStringRef *hw = dlsym(vt, "kVTVideoEncoderList_IsHardwareAccelerated");
+	CFArrayRef entries = NULL;
+	OSStatus status = list && type && name ? list(NULL, &entries) : -1;
+	say("hakios: cameracaptured: movie encoder list status=%d\n", (int)status);
+	for (CFIndex i = 0; entries && !status && i < CFArrayGetCount(entries); i++) {
+		CFDictionaryRef info = CFArrayGetValueAtIndex(entries, i);
+		CFNumberRef code = CFDictionaryGetValue(info, *type);
+		CFStringRef ident = CFDictionaryGetValue(info, *name);
+		CFTypeRef hardware = hw ? CFDictionaryGetValue(info, *hw) : NULL;
+		int32_t codec = 0;
+		char text[128] = "?";
+		if (!code || CFGetTypeID(code) != CFNumberGetTypeID() ||
+		    !CFNumberGetValue(code, kCFNumberSInt32Type, &codec) || (codec != 'avc1' && codec != 'hvc1')) continue;
+		if (ident && CFGetTypeID(ident) == CFStringGetTypeID()) {
+			CFStringGetCString(ident, text, sizeof(text), kCFStringEncodingUTF8);
+		}
+		say("hakios: cameracaptured: movie encoder codec=%s hw=%d id=%s\n", codec == 'avc1' ? "avc1" : "hvc1",
+		    hardware == kCFBooleanTrue ? 1 : hardware == kCFBooleanFalse ? 0 : -1, text);
+	}
+	if (entries) CFRelease(entries);
+	dlclose(vt);
+}
+
+/* The movie settings attached to the first video sample supersede the
+ * graph's provisional codec. CMCapture 24B156 merges the overrides below
+ * into the VT properties when it creates the session inside render. */
+typedef void (*movie_render_fn)(id, SEL, CMSampleBufferRef, id);
+static movie_render_fn original_compress;
+static unsigned movie_sink_frames;
+static Ivar compressor_settings;
+static SEL compression_overrides, set_overrides, prefer_speed, alternate_key;
+
+/* H264SW on 24B156 stores both parallelism properties, but its low-
+ * latency Usage 1 skips applying them when building the encoder. Keep
+ * the old preset for the front profile and rear comparison builds. */
+#if defined(HAKIOS_CEPHEUS_REAR) && !defined(HAKIOS_CEPHEUS_AVC_USAGE1)
+#define CEPHEUS_AVC_PARALLEL 1
+#endif
+
+static int32_t
+video_setting(CFDictionaryRef settings, CFStringRef key)
+{
+	CFNumberRef n = CFDictionaryGetValue(settings, key);
+	int32_t value = 0;
+	return n && CFGetTypeID(n) == CFNumberGetTypeID() &&
+	    CFNumberGetValue(n, kCFNumberSInt32Type, &value) ? value : 0;
+}
+
+#ifdef HAKIOS_CEPHEUS_VENUS_INPUT
+#include "venus-input.h"
+#endif
+#ifdef HAKIOS_CEPHEUS_VENUS_APP
+#include "venus-app.h"
+#endif
+
+static void
+compress_video(id self, SEL selector, CMSampleBufferRef sample, id input)
+{
+	uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+#ifdef HAKIOS_CEPHEUS_REAR
+	uint64_t cpu0 = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
+	pthread_override_t boost = NULL;
+#endif
+	CFDictionaryRef base = (CFDictionaryRef)object_getIvar(self, compressor_settings);
+	CFDictionaryRef settings = sample ? CMGetAttachment(sample, CFSTR("RecordingVideoSettings"), NULL) : NULL;
+	if (base && CFGetTypeID(base) != CFDictionaryGetTypeID()) base = NULL;
+	if (settings && CFGetTypeID(settings) == CFDictionaryGetTypeID() && alternate_key) {
+		CFStringRef key = ((CFStringRef (*)(id, SEL))objc_msgSend)(self, alternate_key);
+		if (key) settings = CFDictionaryGetValue(settings, key);
+	}
+	if (!settings) settings = base;
+#ifdef HAKIOS_CEPHEUS_VENUS_APP
+	if (venus_app_render(self, sample, settings, base)) goto rendered;
+#endif
+	if (settings && CFGetTypeID(settings) == CFDictionaryGetTypeID()) {
+		int32_t w = video_setting(settings, CFSTR("AVVideoWidthKey"));
+		int32_t h = video_setting(settings, CFSTR("AVVideoHeightKey"));
+		if (base && !w && !h) {
+			w = video_setting(base, CFSTR("AVVideoWidthKey"));
+			h = video_setting(base, CFSTR("AVVideoHeightKey"));
+		}
+		CFStringRef codec = CFDictionaryGetValue(settings, CFSTR("AVVideoCodecKey"));
+		static unsigned observed;
+		unsigned n = __atomic_add_fetch(&observed, 1, __ATOMIC_RELAXED);
+#ifdef HAKIOS_CEPHEUS_VENUS_INPUT
+		if (n <= 2 || n == 60 || n % 300 == 0) venus_sample_input(sample, n);
+#endif
+		if (n <= 2 || n % 300 == 0) {
+			char name[32] = "?";
+			if (codec && CFGetTypeID(codec) == CFStringGetTypeID())
+				CFStringGetCString(codec, name, sizeof(name), kCFStringEncodingUTF8);
+			say("hakios: cameracaptured: AVC input=%u %dx%d codec=%s attached=%d\n", n, w, h, name, settings != base);
+		}
+		if (codec && CFEqual(codec, CFSTR("avc1")) && ((w == 1280 && h == 720) || (w == 720 && h == 1280))) {
+			CFDictionaryRef old = (CFDictionaryRef)((id (*)(id, SEL))objc_msgSend)(self, compression_overrides);
+			if (old && CFGetTypeID(old) != CFDictionaryGetTypeID()) goto live;
+			const int32_t rate = 4000000, fps = 30;
+#ifdef CEPHEUS_AVC_PARALLEL
+			/* Leave headroom for the concurrent camera read and ISP. */
+			const int32_t cores = cepheus_active_avc_cores();
+			const int32_t preset = cores ? 0 : 1, slices = 12;
+#else
+			const int32_t preset = 1;
+#endif
+#ifdef CEPHEUS_AVC_PARALLEL
+			qos_class_t qos = qos_class_self();
+			if (cores == 6 && qos != QOS_CLASS_USER_INTERACTIVE)
+				boost = pthread_override_qos_class_start_np(pthread_self(), QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
+			if (old && CFDictionaryContainsKey(old, CFSTR("EncoderUsage")) &&
+			    video_setting(old, CFSTR("EncoderUsage")) == preset &&
+#ifdef CEPHEUS_AVC_PARALLEL
+			    (!cores || (video_setting(old, CFSTR("NumberOfParallelCores")) == cores &&
+			    video_setting(old, CFSTR("NumberOfSlices")) == slices)) &&
+#endif
+			    video_setting(old, CFSTR("AverageBitRate")) == rate &&
+			    video_setting(old, CFSTR("ExpectedFrameRate")) == fps) goto live;
+			CFMutableDictionaryRef d = old ? CFDictionaryCreateMutableCopy(NULL, 0, old) :
+			    CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+			if (!d) goto live;
+			CFNumberRef bps = CFNumberCreate(NULL, kCFNumberSInt32Type, &rate);
+			CFNumberRef hz = CFNumberCreate(NULL, kCFNumberSInt32Type, &fps);
+			CFNumberRef usage = CFNumberCreate(NULL, kCFNumberSInt32Type, &preset);
+			if (bps && hz && usage) {
+#ifdef CEPHEUS_AVC_PARALLEL
+				CFNumberRef workers = CFNumberCreate(NULL, kCFNumberSInt32Type, &cores);
+				CFNumberRef parts = CFNumberCreate(NULL, kCFNumberSInt32Type, &slices);
+				if (cores && workers && parts) {
+					CFDictionarySetValue(d, CFSTR("ProfileLevel"), CFSTR("H264_Main_3_1"));
+					CFDictionarySetValue(d, CFSTR("H264EntropyMode"), CFSTR("CAVLC"));
+					CFDictionarySetValue(d, CFSTR("NumberOfParallelCores"), workers);
+					CFDictionarySetValue(d, CFSTR("NumberOfSlices"), parts);
+					CFDictionarySetValue(d, CFSTR("MaxKeyFrameInterval"), hz);
+					say("hakios: cameracaptured: AVC requested cores=%d slices=%d qos=%u override=%d\n",
+					    cores, slices, (unsigned)qos, !!boost);
+				}
+				if (workers) CFRelease(workers);
+				if (parts) CFRelease(parts);
+#endif
+				CFDictionarySetValue(d, CFSTR("EncoderUsage"), usage);
+				CFDictionarySetValue(d, CFSTR("RealTime"), kCFBooleanTrue);
+				CFDictionarySetValue(d, CFSTR("AllowFrameReordering"), kCFBooleanFalse);
+				CFDictionarySetValue(d, CFSTR("ExpectedFrameRate"), hz);
+				CFDictionarySetValue(d, CFSTR("AverageBitRate"), bps);
+				((void (*)(id, SEL, bool))objc_msgSend)(self, prefer_speed, true);
+				((void (*)(id, SEL, id))objc_msgSend)(self, set_overrides, (id)d);
+				say("hakios: cameracaptured: AVC requested EncoderUsage=%d fps=%d bps=%d\n", preset, fps, rate);
+			}
+			if (usage) CFRelease(usage);
+			if (bps) CFRelease(bps);
+			if (hz) CFRelease(hz);
+			CFRelease(d);
+		}
+	}
+live:
+	original_compress(self, selector, sample, input);
+#ifdef HAKIOS_CEPHEUS_VENUS_APP
+rendered:
+#endif
+#ifdef HAKIOS_CEPHEUS_REAR
+	if (boost) pthread_override_qos_class_end_np(boost);
+	static uint64_t caller_cpu;
+	__atomic_fetch_add(&caller_cpu, clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - cpu0, __ATOMIC_RELAXED);
+#endif
+	static uint64_t elapsed;
+	static unsigned calls;
+	__atomic_fetch_add(&elapsed, clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0, __ATOMIC_RELAXED);
+	unsigned count = __atomic_add_fetch(&calls, 1, __ATOMIC_RELAXED);
+	if (count % 60 == 0) {
+		uint64_t ns = __atomic_exchange_n(&elapsed, 0, __ATOMIC_RELAXED);
+#ifdef HAKIOS_CEPHEUS_REAR
+		uint64_t cpu = __atomic_exchange_n(&caller_cpu, 0, __ATOMIC_RELAXED);
+		say("hakios: cameracaptured: AVC samples=%u mean_render_us=%llu caller_cpu_us=%llu\n", count,
+		    (unsigned long long)(ns / 60000), (unsigned long long)(cpu / 60000));
+#else
+		say("hakios: cameracaptured: AVC samples=%u mean_render_us=%llu\n", count,
+		    (unsigned long long)(ns / 60000));
+#endif
+	}
+}
+
+static void
+avc_init(void)
+{
+	Class cls = objc_getClass("BWVideoCompressorNode");
+	SEL render = sel_registerName("renderSampleBuffer:forInput:");
+	Method m = cls ? class_getInstanceMethod(cls, render) : NULL;
+	alternate_key = sel_registerName("alternateCompressionSettingsKey");
+	if (!cls || !types_are(class_getInstanceMethod(cls, alternate_key), "^{}@:")) alternate_key = NULL;
+	compressor_settings = cls ? class_getInstanceVariable(cls, "_compressionSettings") : NULL;
+	compression_overrides = sel_registerName("compressionPropertiesOverrides");
+	set_overrides = sel_registerName("setCompressionPropertiesOverrides:");
+	prefer_speed = sel_registerName("setPrioritizeEncodingSpeedOverQuality:");
+	if (compressor_settings && ivar_getTypeEncoding(compressor_settings)[0] == '@' &&
+	    types_are(m, "v@:^{}@") && strstr(method_getTypeEncoding(m), "^{opaqueCMSampleBuffer") &&
+	    m != class_getInstanceMethod(class_getSuperclass(cls), render) &&
+	    types_are(class_getInstanceMethod(cls, compression_overrides), "@@:") &&
+	    types_are(class_getInstanceMethod(cls, set_overrides), "v@:@") &&
+	    types_are(class_getInstanceMethod(cls, prefer_speed), "v@:B")) {
+		original_compress = (movie_render_fn)method_getImplementation(m);
+#ifdef HAKIOS_CEPHEUS_VENUS_APP
+		venus_app_init(cls);
+#endif
+		method_setImplementation(m, (IMP)compress_video);
+	}
+	say("hakios: cameracaptured: AVC configuration=%d\n", !!original_compress);
+}
+
+/* Only observe the movie writer's own typed CMSampleBuffer entry point.
+ * Neither audio nor video samples are replaced, delayed or retained here. */
+static movie_render_fn original_movie_render;
+
+static void
+movie_render(id self, SEL selector, CMSampleBufferRef sample, id input)
+{
+	CMFormatDescriptionRef fmt = sample ? CMSampleBufferGetFormatDescription(sample) : NULL;
+	if (fmt && CMFormatDescriptionGetMediaType(fmt) == kCMMediaType_Video) {
+		unsigned n = __atomic_add_fetch(&movie_sink_frames, 1, __ATOMIC_RELAXED);
+		if (n == 1 || n % 60 == 0) {
+			uint32_t kind = CMFormatDescriptionGetMediaSubType(fmt);
+			CMTime pts = CMSampleBufferGetPresentationTimeStamp(sample);
+			say("hakios: cameracaptured: movie sink video=%u type=%#x bytes=%zu pts=%lld/%d\n",
+			    n, kind, CMSampleBufferGetTotalSampleSize(sample), (long long)pts.value, pts.timescale);
+		}
+	}
+	original_movie_render(self, selector, sample, input);
+}
+
+static void
+movie_sink_init(void)
+{
+	Class cls = objc_getClass("BWQuickTimeMovieFileSinkNode");
+	SEL render = sel_registerName("renderSampleBuffer:forInput:");
+	Method m = cls ? class_getInstanceMethod(cls, render) : NULL;
+	const char *signature = m ? method_getTypeEncoding(m) : NULL;
+	if (signature && types_are(m, "v@:^{}@") && strstr(signature, "^{opaqueCMSampleBuffer") &&
+	    m != class_getInstanceMethod(class_getSuperclass(cls), render)) {
+		original_movie_render = (movie_render_fn)method_getImplementation(m);
+		method_setImplementation(m, (IMP)movie_render);
+	}
+	say("hakios: cameracaptured: movie sink observer=%d signature=%s\n", !!original_movie_render,
+	    signature ? signature : "absent");
+}
+#endif
+
 static void
 camera_init(void)
 {
@@ -537,6 +817,20 @@ camera_init(void)
 		return;
 	}
 	original_factory = (factory_fn)was;
+#ifdef HAKIOS_CEPHEUS_REAR_PAIR
+	/* N104's SuperWide enables GDC at the source, independently of
+	 * stabilization on the output connection. Keep both ends consistent. */
+	bool available = replace("FigCaptureSourceAttributes", "geometricDistortionCorrectionSupported",
+	    "B@:", (IMP)no_source_warp, NULL);
+	bool gdc = replace("FigCaptureSourceConfiguration", "geometricDistortionCorrectionEnabled",
+	    "B@:", (IMP)no_source_warp, NULL);
+	bool cinematic = replace("FigCaptureSourceConfiguration", "cinematicFramingEnabled",
+	    "B@:", (IMP)no_source_warp, NULL);
+	bool strength = replace("FigCaptureSourceConfiguration", "videoStabilizationStrength",
+	    "i@:", (IMP)no_stabilization, NULL);
+	say("hakios: cameracaptured: cepheus source warp off capability=%d gdc=%d cinematic=%d strength=%d\n",
+	    available, gdc, cinematic, strength);
+#endif
 	replace("FigVideoCaptureConnectionConfiguration", "videoStabilizationMethod", "i@:", (IMP)no_stabilization, NULL);
 	replace("FigVideoCaptureConnectionConfiguration", "videoStabilizationType", "i@:", (IMP)no_stabilization, NULL);
 	if (replace("BWAudioSourceNode", "start:", "B@:^@", (IMP)audio_source_start, &was)) {
@@ -567,6 +861,11 @@ camera_init(void)
 	    (IMP)no_prewarm, NULL);
 	preview_path();
 	register_hevc_encoder();
+#ifdef HAKIOS_CEPHEUS_VIDEO
+	video_encoder_list();
+	avc_init();
+	movie_sink_init();
+#endif
 	say("hakios: cameracaptured: the camera is the kernel's (/dev/hakios-camera)\n");
 }
 
@@ -593,6 +892,9 @@ static int stitcher_rotation = -1;
 static void
 stitcher_set_rotation(id self, SEL sel, int degrees)
 {
+#ifdef HAKIOS_CEPHEUS_CAMERA
+	say("hakios: cameracaptured: cepheus: graph rotation=%d\n", degrees);
+#endif
 	stitcher_rotation = degrees;
 	original_stitcher_rotation(self, sel, degrees);
 }
@@ -610,11 +912,16 @@ set_crop_mode(id self, SEL sel, int mode)
 	if (mode == 1) {
 		SEL rotate = sel_registerName("setRotationDegrees:");
 		int degrees = stitcher_rotation >= 0 ? stitcher_rotation : 90;
+#if defined(HAKIOS_CEPHEUS_FRONT_ONLY) || defined(HAKIOS_CEPHEUS_REAR)
+		/* The ISP already applies the board's per-sensor half-turn. Match
+		 * Camera's 90-degree portrait movie at the preview output only. */
+		if (degrees == 270) degrees = 90;
+#endif
 
 		if (class_respondsToSelector(object_getClass(self), rotate)) {
 			((void (*)(id, SEL, int))objc_msgSend)(self, rotate, degrees);
-			say("hakios: cameracaptured: the Preview Scaler turns the camera's buffer by %d degrees (the stitcher's, which is "
-			    "passed by%s)\n", degrees, stitcher_rotation >= 0 ? "" : "; none given yet: 90");
+			say("hakios: cameracaptured: the Preview Scaler turns the camera's buffer by %d degrees (graph=%d)\n",
+			    degrees, stitcher_rotation);
 		} else {
 			say("hakios: cameracaptured: the Preview Scaler has no setRotationDegrees: the preview stays unturned\n");
 		}

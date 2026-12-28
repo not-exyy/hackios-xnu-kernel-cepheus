@@ -48,6 +48,23 @@ def json_file(path, value):
     path.write_text(json.dumps(value, indent=2, ensure_ascii=False) + '\n')
 
 
+def check_siri_resources(tree):
+    # The main settings view belongs to SiriSetup, not SiriCloudSettings.
+    # Both frameworks ship the same named table, but lookups are bundle-local.
+    framework = tree / 'System/Library/PrivateFrameworks/SiriSetup.framework'
+    info = plistlib.loads((framework / 'Info.plist').read_bytes())
+    if info.get('CFBundleIdentifier') != 'com.apple.siri.SiriSetup':
+        raise ValueError(f'Unexpected Siri settings bundle in {framework}')
+    table = plistlib.loads((framework / 'Localizable-Settings.loctable').read_bytes())
+    keys = ('MAIN_PLACARD_VIEW_TITLE', 'MAIN_PLACARD_SUBTITLE_CLASSIC',
+            'SIRI_ENABLEMENT_ROW_TURN_ON_TITLE', 'LANGUAGE_ROW_TITLE', 'VOICE_ROW_TITLE',
+            'RESPONSE_ROW_TITLE', 'VOICE_USAGE_FOOTER', 'RESTRICT_ACCESS_ROW_TITLE',
+            'SUGGESTIONS_ROW_TITLE', 'ACCESSIBILITY_SETTINGS_BUTTON_TITLE')
+    missing = [key for key in keys if not table.get('en', {}).get(key)]
+    if missing:
+        raise ValueError(f'Missing Siri settings labels in {framework}: {missing}')
+
+
 def select():
     selected = {}
     apps = []
@@ -84,7 +101,6 @@ def select():
     # selected path use the IPSW as source and compare newly converted binaries separately.
     for line in (FW / 'springboard/compact-exclusions.txt').read_text().splitlines():
         if line.startswith('Applications/') or line in ('System/Library/ExtensionKit/Extensions',
-                'System/Library/PrivateFrameworks/SiriSetup.framework',
                 'System/Library/Fonts/CoreAddition/AppleColorEmoji-160px.ttc'):
             continue
         rel = Path(line)
@@ -185,6 +201,7 @@ if __name__ == '__main__':
     directory.mkdir(parents=True, exist_ok=True)
     if not args.pack_only:
         prepare(directory)
+        check_siri_resources(directory/'image-tree')
     subprocess.run([sys.executable, REPO/'tools/apfs/mkapfs.py', '-z', '-o', directory/'system.apfs',
                     'System=' + str(directory/'image-tree')], check=True)
     if (directory/'system.apfs').stat().st_size > WINDOW:

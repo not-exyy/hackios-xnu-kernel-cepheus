@@ -1,0 +1,104 @@
+--- a/drivers/board/camera.c
++++ b/drivers/board/camera.c
+@@ -128,6 +128,7 @@
+ #define TLMM_PHYS               (darwin_board()->pins.tlmm)     /* the SoC file's pins { } */
+ static vm_offset_t tlmm;
+ #define DARWIN_TLMM             tlmm
++#define TLMM_WHOLE_CONTROLLER   1
+ #include "tlmm.h"                    /* a pin's two registers, and the four things done with them */
+ 
+ /*
+@@ -158,7 +159,7 @@
+ 	{ "S5KHM2SD", "camera-s5khm2sd.tab", REGS_SMIA, 1, 2, true, 32, 0x800 },
+ 	{ "OV16A1Q", "camera-ov16a1q.tab", REGS_OV16, 3, 0, false, 0x100, 0xf80 },
+ 	{ "S5K4H7", "camera-s5k4h7.tab", REGS_SMIA, 1, 2, false, 32, 0x200 },
+-	{ "S5K3T1", "camera-s5k3t1.tab", REGS_SMIA, 2, 2, false, 0x20, 0x200 },
++	{ "S5K3T1", "camera-s5k3t1.tab", REGS_SMIA, 1, 2, false, 0x20, 0x200 },
+ };
+ /* a sensor as the rest of this file works on it: the board's wiring, its chip's ways, its clocks' registers */
+ struct sensor_hw {
+@@ -4309,12 +4310,38 @@
+ 	return (uint64_t)o->width * o->height <= DARWIN_MOST_PIXELS && o->fps_milli <= DARWIN_MOST_FPS_MILLI;
+ }
+ 
+-/*
+- * The sensor (and its mode) the sessions take: its tables, the mode asked for or else the one with
+- * the most pixels of those at 4:3 that darwin_mode_fits() (the wide one's 4000x3000, the front one's
+- * 2304x1728, the ultra-wide's 3264x2448, the macro's 1600x1200), the colour bars' source (cam_pattern),
+- * the first exposure. False if the sensor cannot be used, or the mode asked for is past those limits.
+- */
++static bool
++darwin_mode_supported(const struct ctab_mode *mode)
++{
++	return darwin_mode_fits(mode) && mode->width && mode->height && mode->width % 4 == 0 &&
++	    mode->lanes >= 1 && mode->lanes <= (mode->cphy ? 3u : 4u) &&
++	    mode->data_type == RAW10_DT && mode->fps_milli && mode->frame_length;
++}
++
++/* Prefer 4:3 if available. The fitting S5K3T1 mode is four lines short. */
++static uint32_t
++darwin_default_mode(const struct ctab_mode *modes, uint32_t count)
++{
++	uint32_t best = count;
++	uint64_t best_pixels = 0;
++	bool best_four_three = false;
++	for (uint32_t m = 0; m < count; m++) {
++		const struct ctab_mode *mode = &modes[m];
++		if (!darwin_mode_supported(mode)) {
++			continue;
++		}
++		const bool four_three = (uint64_t)mode->width * 3 == (uint64_t)mode->height * 4;
++		const uint64_t pixels = (uint64_t)mode->width * mode->height;
++		if (four_three == best_four_three ? pixels > best_pixels : four_three) {
++			best = m;
++			best_pixels = pixels;
++			best_four_three = four_three;
++		}
++	}
++	return best;
++}
++
++/* Load the requested or default mode and its initial exposure. */
+ static bool
+ darwin_select(unsigned index, uint32_t mode_n)
+ {
+@@ -4326,17 +4353,10 @@
+ 		return false;
+ 	}
+ 	if (mode_n >= ctab->modes) {
+-		uint64_t best = 0;
+-
+-		mode_n = 0;
+-		for (uint32_t m = 0; m < ctab->modes; m++) {
+-			const struct ctab_mode *o = &ctab_modes[m];
+-			uint64_t pixels = (uint64_t)o->width * o->height;
+-
+-			if (o->width * 3 == o->height * 4 && darwin_mode_fits(o) && pixels > best) {
+-				best = pixels;
+-				mode_n = m;
+-			}
++		mode_n = darwin_default_mode(ctab_modes, ctab->modes);
++		if (mode_n == ctab->modes) {
++			say("camera: none of the sensor's modes fit a Darwin capture session\n");
++			return false;
+ 		}
+ 	}
+ 	if (!darwin_mode_fits(&ctab_modes[mode_n])) {
+@@ -4345,13 +4365,12 @@
+ 		    DARWIN_MOST_PIXELS, DARWIN_MOST_FPS_MILLI / 1000, DARWIN_MOST_FPS_MILLI % 1000);
+ 		return false;
+ 	}
++	if (!darwin_mode_supported(&ctab_modes[mode_n])) {
++		say("camera: mode %u has unsupported capture parameters\n", mode_n);
++		return false;
++	}
+ 	darwin_mode_n = mode_n;
+ 	darwin_mode = &ctab_modes[mode_n];
+-	if (darwin_mode->lanes < 1 || darwin_mode->lanes > (darwin_mode->cphy ? 3u : 4u) || darwin_mode->data_type != RAW10_DT ||
+-	    darwin_mode->width % 4 != 0 || darwin_mode->fps_milli == 0 || darwin_mode->frame_length == 0) {
+-		say("camera: mode %u is not what this is written for\n", mode_n);
+-		return false;
+-	}
+ 	darwin_line_ns = (uint32_t)(1000000000000ull / ((uint64_t)darwin_mode->fps_milli * darwin_mode->frame_length));
+ 	uint32_t pattern = 0, count = 0;
+ 	const struct ctab_entry *tpgon;

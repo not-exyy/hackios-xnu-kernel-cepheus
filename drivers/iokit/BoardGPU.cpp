@@ -276,6 +276,45 @@ static struct {
 	uint32_t shownWaits;                    /* submissions that waited for the display's copy of a surface they draw into */
 } gGPUStat;
 
+/* Submission history for the hang report, under gGPULock. The native A640
+ * retains DMA backing until cold reset, so this is diagnostic only. */
+#define GPU_OWNERS              512
+static struct {
+	uint32_t fence;
+	int pid;
+} gGPUOwners[GPU_OWNERS];
+
+static void
+gpuOwnerNote(uint32_t fence, int pid)
+{
+	if (fence != 0) {
+		gGPUOwners[fence % GPU_OWNERS].fence = fence;
+		gGPUOwners[fence % GPU_OWNERS].pid = pid;
+	}
+}
+
+/* Walk the single ring backwards. Stop at the first completed fence:
+ * hakios_gpu_done() also takes an A640 hardware sample on completion. */
+static void
+gpuReportPending(void)
+{
+	uint32_t fence = hakios_gpu_last(), pending = 0;
+	int pid = -1;
+
+	for (unsigned i = 0; i < GPU_OWNERS && fence != 0; i++) {
+		const unsigned slot = fence % GPU_OWNERS;
+		if (gGPUOwners[slot].fence != fence || hakios_gpu_done(fence)) {
+			break;
+		}
+		pending = fence;
+		pid = gGPUOwners[slot].pid;
+		fence = fence == 1 ? ~0u : fence - 1;   /* submission zero is skipped */
+	}
+	if (pending != 0) {
+		IOLog("HakiosGPU: oldest pending submission in history: fence %u, pid %d\n", pending, pid);
+	}
+}
+
 /* Wait for the 3D core to be done with submission `fence`; with the lock held, which is let go of while waiting. */
 static bool
 gpuWait(uint32_t fence, uint64_t milliseconds)
@@ -283,12 +322,12 @@ gpuWait(uint32_t fence, uint64_t milliseconds)
 	uint64_t began = mach_absolute_time(), patience;
 
 	nanoseconds_to_absolutetime(milliseconds * NSEC_PER_MSEC, &patience);
-	for (bool waited = false;; waited = true) {
+	for (uint32_t iter = 0;; iter++) {
 		if (!hakios_gpu_ready()) {
 			return false;
 		}
 		if (hakios_gpu_done(fence)) {
-			if (waited) {
+			if (iter != 0) {
 				gGPUStat.waits++;
 				gGPUStat.waiting += mach_absolute_time() - began;
 			}
@@ -297,8 +336,9 @@ gpuWait(uint32_t fence, uint64_t milliseconds)
 		if (mach_absolute_time() - began >= patience || gGPUReported) {
 			break;                  /* (a GPU that has stopped answering is not waited for again) */
 		}
+		const uint32_t askUs = iter < 8 ? 50 : iter < 16 ? 100 : GPU_ASK_AGAIN_US;
 		IOLockUnlock(gGPULock);
-		delay_for_interval(GPU_ASK_AGAIN_US, NSEC_PER_USEC);
+		delay_for_interval(askUs, NSEC_PER_USEC);
 		IOLockLock(gGPULock);
 	}
 	/*
@@ -442,6 +482,19 @@ HakiosGPU::start(IOService * provider)
 
 static bool gGPUServiceStarted;
 
+/* Keep native A640 power changes serialized with submissions and shutdown.
+ * Never queue a governor tick behind a busy client. */
+extern "C" bool board_gpu_dcvs_tick(bool (*tick)(void));
+extern "C" bool
+board_gpu_dcvs_tick(bool (*tick)(void))
+{
+	if (!gGPULock || !tick) return false;
+	if (!IOLockTryLock(gGPULock)) return true;
+	const bool keep = tick();
+	IOLockUnlock(gGPULock);
+	return keep;
+}
+
 void
 HakiosGPUStart(void)
 {
@@ -550,10 +603,10 @@ struct gpu_kept {
 	uint64_t                        address, size, since;
 	uint32_t                        flags;
 };
-#define GPU_KEPT                48
-#define GPU_KEPT_BYTES          (160ull << 20)
+#define GPU_KEPT                96
+#define GPU_KEPT_BYTES          (192ull << 20)
 #define GPU_KEPT_SECONDS        60              /* a buffer not asked for again in so long is let go */
-#define GPU_KEEP_FROM           (256u << 10)    /* bytes: smaller ones are not worth it */
+#define GPU_KEEP_FROM           (16u << 10)     /* bytes: smaller ones are not worth it */
 static TUNABLE(uint32_t, gGPUKeep, "gpu_keep", 1);      /* boot-arg gpu_keep=0 (a test): none kept; gpu_keep=2: kept ones cleared when given again */
 
 class HakiosGPUUserClient : public IOUserClient
@@ -794,6 +847,7 @@ gpuSayWhose(void)
 	uint64_t ib[2] = { 0, 0 };
 	static const char * const which[2] = { "the first command buffer", "the second command buffer" };
 
+	gpuReportPending();
 	hakios_gpu_ib(ib);
 	for (unsigned k = 0; k < 2; k++) {
 		bool said = false;
@@ -1894,6 +1948,7 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 			request->fence = hakios_gpu_submit(addresses, words, count);
 		}
 	}
+	gpuOwnerNote(request->fence, fPid);
 	/* (after the submission given again, too: clientClose() and gpu_fair_ms wait for this one) */
 	fLastFence = request->fence != 0 ? request->fence : fLastFence;
 	if (gpu_log && request->fence != 0) {

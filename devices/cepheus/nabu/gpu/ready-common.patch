@@ -1,0 +1,232 @@
+--- a/drivers/board/ftm5_cepheus.c
++++ b/drivers/board/ftm5_cepheus.c
+@@ -307,9 +307,27 @@
+ static struct ftm5_cepheus_slots slots;
+ static bool pins_saved, stopping;
+ static unsigned reports_logged;
++/* Allow a longer FIFO trace only in the physical-only GPU benchmark.
++ * Status packets also consume FIFO records. Keep the 16-record prefix
++ * and all other profiles unchanged. */
++static uint32_t
++ftm5_ui_trace_limit(uint32_t requested)
++{
++	uint32_t bench = 0, physical = 0;
++	if (requested <= 128) {
++		return requested;
++	}
++	if (PE_parse_boot_argn("a640_bench", &bench, sizeof(bench)) && bench == 1 &&
++	    PE_parse_boot_argn("a640_physical", &physical, sizeof(physical)) && physical == 1) {
++		return requested > 512 ? 512 : requested;
++	}
++	return 128;
++}
++
+ static uint32_t fifo_trace_limit;
+ static unsigned fifo_trace_early, fifo_trace_late;
+ static uint64_t fifo_trace_after;
++extern uint64_t hakios_bench_fifo_after;
+ static unsigned fifo_trace_status, fifo_trace_empty;
+ static uint32_t fifo_poll_ms;
+ static unsigned fifo_nonempty;
+@@ -2549,6 +2567,11 @@
+ 			clock_interval_to_deadline(fifo_poll_ms, NSEC_PER_MSEC, &next_poll);
+ 		}
+ 		if (fifo_probe == 2) {
++			if (fifo_trace_limit == 512) {
++				__atomic_store_n(&hakios_bench_fifo_after, fifo_trace_after, __ATOMIC_RELEASE);
++				say("ftm5: extended ui limit=%u after_ticks=%llu\n",
++				    fifo_trace_limit, (unsigned long long)fifo_trace_after);
++			}
+ 			say("ftm5: Linux probe ready, SYS F1 verified, active scan; waiting for GPIO122 ms=%u\n",
+ 			    (unsigned)(now_us() / 1000));
+ 		} else if (fifo_cycle == 1) {
+@@ -2643,6 +2666,8 @@
+ 			sleep_ms(8);
+ 		}
+ 	}
++	if (fifo_trace_limit == 512)
++		__atomic_store_n(&hakios_bench_fifo_after, 0, __ATOMIC_RELEASE);
+ 	if (pin_trace.live) { dump_pins(); }
+ 	if (pmic_trace.live) { dump_ldo1(); }
+ 	if (timing.live) { dump_timing(); }
+@@ -2742,9 +2767,7 @@
+ 	if (fifo_poll_ms && (fifo_poll_ms < 40 || fifo_poll_ms > 200)) {
+ 		fifo_poll_ms = 0;
+ 	}
+-	if (fifo_trace_limit > 128) {
+-		fifo_trace_limit = 128;
+-	}
++	fifo_trace_limit = ftm5_ui_trace_limit(fifo_trace_limit);
+ 	if (fifo_trace_limit) {
+ 		clock_interval_to_deadline(90, NSEC_PER_SEC, &fifo_trace_after);
+ 	}
+--- a/drivers/board/input.c
++++ b/drivers/board/input.c
+@@ -291,6 +291,8 @@
+ 
+ /* Software replay markers are separate from the hardware touch clock. */
+ uint32_t hakios_bench_down;
++/* Atomic publisher slots shared with the diagnostic presenter. */
++uint64_t hakios_bench_cue, hakios_bench_fifo_after;
+ 
+ static bool
+ a640_bench_lines(void)
+--- a/drivers/iokit/MiniIOMobileFramebuffer.cpp
++++ b/drivers/iokit/MiniIOMobileFramebuffer.cpp
+@@ -241,6 +241,10 @@
+  * touch takes to show (tools/latency.py; the touch's own lines: bsd/dev/board/input.c).
+  */
+ static TUNABLE(uint32_t, gTouchLat, "touch_lat", 0);
++static TUNABLE(uint32_t, gCuePhysical, "a640_physical", 0);
++static TUNABLE(uint32_t, gCueBench, "a640_bench", 0);
++static TUNABLE(uint32_t, gCueTrace, "ftm5_trace", 0);
++extern "C" uint64_t hakios_bench_cue, hakios_bench_fifo_after;
+ /* boot-arg fb_fps (1, the default): a line a second while something moves, the frames shown in it ("fps:") */
+ static TUNABLE(uint32_t, gFps, "fb_fps", 1);
+ /*
+@@ -715,6 +719,8 @@
+ 	void present(const uint8_t * swap, IOMobileFramebufferUserClient * client);
+ 	uint64_t show(const uint8_t * swap, MiniIOSurface ** surfaces);
+ 	void presenter(void);
++	void drawThermalCue(bool idle);
++	unsigned fCueKey, fCueState;
+ 	static void presenterMain(void * self, wait_result_t result);
+ 	void reportFrameTimes(void);
+ 	void drawLayer(MiniIOSurface * s, const int32_t * src, const int32_t * dst);
+@@ -1002,6 +1008,7 @@
+ 		thread_set_thread_name(thread, "frames to the panel: a helper");
+ 		thread_deallocate(thread);
+ 	}
++	fCueKey = fCueState = 0;
+ 	fBase = (uint8_t *) vinfo.v_baseaddr;
+ 	fPanelWidth = vinfo.v_width;
+ 	fPanelHeight = vinfo.v_height;
+@@ -2721,6 +2728,101 @@
+ 	((IOMobileFramebuffer *) self)->presenter();
+ }
+ 
++/* Physical-only Mi 9 test. Draw into the panel copy, never into IOSurface.
++ * Status is advisory: the GPU checks its own temperature on every step. */
++static bool
++cueEnabled(void)
++{
++	return gCuePhysical == 1 && gCueBench == 1 && gCueTrace == 512 && gTouchLat == 1;
++}
++
++static unsigned
++cueState(uint64_t sample, uint64_t now, uint64_t fifoAfter, unsigned *hot)
++{
++	const uint64_t time = sample >> 12;
++	const unsigned state = (sample >> 10) & 3;
++	const bool fresh = time && time <= now && now - time <= 500000 && (sample & 1023) <= 999;
++	*hot = fresh ? sample & 1023 : 1000;
++	if (state == 2 && fresh)
++		return 2;
++	return fresh && state == 1 && *hot < 550 && fifoAfter && now >= fifoAfter ? 1 : 0;
++}
++
++/* 5x7 glyphs: digits, Ж Д И Т А П С О, decimal point, degree and dash. */
++static const uint8_t cueFont[][7] = {
++	{14,17,19,21,25,17,14}, {4,12,4,4,4,4,14}, {14,17,1,2,4,8,31},
++	{30,1,1,14,1,1,30}, {2,6,10,18,31,2,2}, {31,16,16,30,1,1,30},
++	{14,16,16,30,17,17,14}, {31,1,2,4,8,8,8}, {14,17,17,14,17,17,14},
++	{14,17,17,15,1,1,14}, {21,21,14,4,14,21,21}, {7,9,9,9,9,31,17},
++	{17,17,19,21,25,17,17}, {31,4,4,4,4,4,4}, {14,17,17,31,17,17,17},
++	{31,17,17,17,17,17,17}, {14,17,16,16,16,17,14}, {14,17,17,17,17,17,14},
++	{0,0,0,0,0,6,6}, {6,9,6,0,0,0,0}, {0,0,0,31,0,0,0}
++};
++
++static void
++cuePaint(volatile uint32_t *base, unsigned stride, unsigned state, unsigned hot)
++{
++	/* ЖДИ / ТАП / СТОП. Last state records a drag, not a passed test. */
++	static const uint8_t label[3][4] = { {10,11,12,0}, {13,14,15,0}, {16,13,17,15} };
++	static const uint32_t colors[] = {0xffffc149, 0xff44f8a7, 0xff76cafe};
++	const uint32_t accent = colors[state];
++	const unsigned digits[] = {hot / 100, hot / 10 % 10, 18, hot % 10, 19, 16};
++	for (unsigned y = 0; y < 96; ++y) {
++		volatile uint32_t *row = base + (930 + y) * stride + 276;
++		const int dy = (int)y - 48;
++		for (unsigned x = 0; x < 528; ++x) {
++			const int dx = x < 48 ? 48 - (int)x : x > 479 ? (int)x - 479 : 0;
++			const int r2 = dx * dx + dy * dy;
++			if (r2 > 48 * 48)
++				continue;
++			uint32_t pixel = (r2 >= 44 * 44 || x < 42) ? accent : 0xff101924;
++			if (y >= 20 && y < 76 && x >= 60 && x < 252) {
++				const unsigned i = (x - 60) / 48, col = ((x - 60) / 8) % 6;
++				if ((i < 3 || state == 2) && col < 5 &&
++				    (cueFont[label[state][i]][(y - 20) / 8] & (16U >> col)))
++					pixel = accent;
++			}
++			if (y >= 27 && y < 69 && x >= 275 && x < 491) {
++				const unsigned i = (x - 275) / 36, col = ((x - 275) / 6) % 6;
++				const unsigned glyph = hot >= 1000 && i < 4 && i != 2 ? 20 : digits[i];
++				if (col < 5 && (cueFont[glyph][(y - 27) / 6] & (16U >> col)))
++					pixel = 0xfff4f8ff;
++			}
++			row[x] = pixel;
++		}
++	}
++}
++
++/* Presenter only, with fLock held and never fSwapLock. */
++void
++IOMobileFramebuffer::drawThermalCue(bool idle)
++{
++	if (!cueEnabled() || !fGraphics || !gPanel.cepheus || fFlipCount || !fBase ||
++	    fPanelWidth != 1080 || fPanelHeight != 2340 || fRowBytes != 4320 ||
++	    vinfo.v_physaddr != 0x9c000000 || ((uintptr_t)fBase & 3))
++		return;
++	const uint64_t sample = __atomic_load_n(&hakios_bench_cue, __ATOMIC_ACQUIRE);
++	const uint64_t trace = __atomic_load_n(&hakios_bench_fifo_after, __ATOMIC_ACQUIRE);
++	const uint64_t now = micros(mach_absolute_time());
++	unsigned hot;
++	const unsigned state = cueState(sample, now, micros(trace), &hot);
++	const unsigned key = 1 + (state << 10) + hot;
++	if (idle && fCueKey == key)
++		return;
++	const uint64_t target = idle ? cepheusScanTarget() : fScanTarget;
++	if (!target || !scanWaitRows(930, 1026, target)) {
++		fCueKey = 0;
++		return;
++	}
++	cuePaint((volatile uint32_t *)fBase, fRowBytes / 4, state, hot);
++	fCueKey = scanInTime(930, target) ? key : 0;
++	if (fCueState != state + 1) {
++		fCueState = state + 1;
++		hakios_tl("nabu-cue: state=%u hot=%u sample=%llu at=%llu idle=%u\n",
++		    state, hot, sample >> 12, now, (unsigned)idle);
++	}
++}
++
+ void
+ IOMobileFramebuffer::presenter(void)
+ {
+@@ -2731,7 +2833,17 @@
+ 	for (;;) {
+ 		IOLockLock(fSwapLock);
+ 		while (fSwapsWaiting == 0) {
+-			IOLockSleep(fSwapLock, fSwap, THREAD_UNINT);
++			if (!bound || !cueEnabled()) {
++				IOLockSleep(fSwapLock, fSwap, THREAD_UNINT);
++			} else if (IOLockSleepDeadline(fSwapLock, fSwap,
++			    mach_absolute_time() + usToAbs(250000), THREAD_UNINT) == THREAD_TIMED_OUT &&
++			    fSwapsWaiting == 0) {
++				IOLockUnlock(fSwapLock);
++				IOLockLock(fLock);
++				drawThermalCue(true);
++				IOLockUnlock(fLock);
++				IOLockLock(fSwapLock);
++			}
+ 		}
+ 		memcpy(swap, fSwap[fSwapFirst], SWAP_SIZE);
+ 		memcpy(surfaces, fSwapSurfaces[fSwapFirst], sizeof(surfaces));
+@@ -3170,6 +3282,7 @@
+ 			}
+ 		}
+ 	}
++	drawThermalCue(false);
+ 	if (fComposing) {
+ 		fBackBuffer = NULL;
+ 		fComposing = false;

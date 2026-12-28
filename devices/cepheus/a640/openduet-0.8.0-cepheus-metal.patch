@@ -1,0 +1,593 @@
+--- a/boot/opencore/Platform/OpenDuet/OpenDuet.c
++++ b/boot/opencore/Platform/OpenDuet/OpenDuet.c
+@@ -35,6 +35,7 @@
+ 	uint64_t layers[4];             /* MediaTek's display units that know which picture is on the screen (OVL); 0: none */
+ };
+ #define DUET_IN_RAMDISK 1               /* the payload is the boot image's RAM disk (an LK phone): the tree says where it is */
++#define DUET_CEPHEUS_GPU 2u             /* cepheus RX2 with the A640 power lease */
+ extern struct duet_config duet_config;
+ 
+ extern uint8_t _head[], _image_end[];
+@@ -48,6 +49,17 @@
+ void duet_fault(uint64_t vector, uint64_t esr, uint64_t elr, uint64_t far);
+ 
+ #define PAGE            4096ULL
++#define CEPHEUS_ZAP_BASE  0x98f15000ULL
++#define CEPHEUS_ZAP_END   0x98f17000ULL
++static int cepheus_zap_ready;
++
++/* A no-map region stays absent from the translation tables even when ABL has
++ * already cut it out of /memory. Other holes retain their usual MMIO mapping. */
++static int cepheus_zap_overlaps(uint64_t base, uint64_t end)
++{
++	return (duet_config.flags & DUET_CEPHEUS_GPU) && base < CEPHEUS_ZAP_END && end > CEPHEUS_ZAP_BASE;
++}
++
+ #define MiB             (1ULL << 20)
+ #define CACHE_LINE      (4ULL << ((READ_SYSREG(CTR_EL0) >> 16) & 15))   /* the smallest data cache line there is */
+ #define GiB             (1ULL << 30)
+@@ -566,8 +578,73 @@
+ 	}
+ }
+ 
++#include "cepheus-drv2.h"
++
++static unsigned cepheus_models, cepheus_drv2_nodes;
++static unsigned cepheus_drv2_fields;
++static bool cepheus_drv2_invalid;
++static struct cepheus_drv2_snapshot cepheus_drv2_early;
++static struct cepheus_rsc_trace cepheus_drv2_trace;
++
++static bool cepheus_drv2_words(const uint8_t *value, uint32_t len, const uint32_t *expected, unsigned n)
++{
++	if (len != n * sizeof(*expected))
++		return false;
++	for (unsigned index = 0; index < n; ++index) {
++		if (be32(value + index * sizeof(*expected)) != expected[index])
++			return false;
++	}
++	return true;
++}
++
++static void cepheus_drv2_property(const char *prop, const uint8_t *value, uint32_t len)
++{
++	static const uint32_t reg[] = {CEPHEUS_DRV2_BASE, 0x100, CEPHEUS_TCS_BASE, 0x3000};
++	static const uint32_t id[] = {2};
++	static const uint32_t tcs[] = {2, 2, 0, 3, 1, 3, 3, 1};
++	unsigned field;
++	bool valid;
++	if (bytes_same(prop, "compatible", sizeof("compatible"))) {
++		field = 1u << 0;
++		valid = len == sizeof("qcom,tcs-drv") && bytes_same(value, "qcom,tcs-drv", len);
++	} else if (bytes_same(prop, "reg", sizeof("reg"))) {
++		field = 1u << 1;
++		valid = cepheus_drv2_words(value, len, reg, sizeof(reg) / sizeof(*reg));
++	} else if (bytes_same(prop, "qcom,drv-id", sizeof("qcom,drv-id"))) {
++		field = 1u << 2;
++		valid = cepheus_drv2_words(value, len, id, sizeof(id) / sizeof(*id));
++	} else if (bytes_same(prop, "qcom,tcs-config", sizeof("qcom,tcs-config"))) {
++		field = 1u << 3;
++		valid = cepheus_drv2_words(value, len, tcs, sizeof(tcs) / sizeof(*tcs));
++	} else {
++		return;
++	}
++	if (!valid || (cepheus_drv2_fields & field))
++		cepheus_drv2_invalid = true;
++	cepheus_drv2_fields |= field;
++}
++
++static void cepheus_drv2_write(uint64_t address, uint32_t value)
++{
++	*(volatile uint32_t *)(uintptr_t)address = value;
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
++static const struct cepheus_drv2_io cepheus_drv2_io = {
++	.read = duet_probe, .write = cepheus_drv2_write,
++};
++
++static bool cepheus_drv2_node(int depth, const char *const *names)
++{
++	return depth == 2 && bytes_same(names[1], "soc", sizeof("soc")) &&
++	    bytes_same(names[2], "mailbox@18220000", sizeof("mailbox@18220000"));
++}
++
+ static void read_tree(const uint8_t *dtb)
+ {
++	enum { ZAP_POOL = 1, ZAP_NO_MAP = 2, ZAP_REG = 4 };
++	unsigned zap_nodes = 0, zap_fields = 0;
++	int zap_node = 0;
+ 	uint32_t off_struct = be32(dtb + 8), off_strings = be32(dtb + 12), off_rsv = be32(dtb + 16);
+ 	const uint8_t *p = dtb + off_struct, *strings = dtb + off_strings;
+ 	const char *names[16];
+@@ -605,6 +682,17 @@
+ 				fail("the tree is too deep", (uint64_t)depth);
+ 			}
+ 			names[depth] = name;
++			if ((duet_config.flags & DUET_CEPHEUS_GPU) && cepheus_drv2_node(depth, names)) {
++				++cepheus_drv2_nodes;
++			}
++			if (depth == 2 && (duet_config.flags & DUET_CEPHEUS_GPU)) {
++				zap_node = bytes_same(names[1], "reserved-memory", sizeof("reserved-memory")) &&
++				    (bytes_same(name, "pil_gpu_region", sizeof("pil_gpu_region")) ||
++				     bytes_same(name, "pil_gpu_region@98f15000", sizeof("pil_gpu_region@98f15000")));
++				if (zap_node && ++zap_nodes != 1) {
++					fail("duplicate ZAP reservation", zap_nodes);
++				}
++			}
+ 			node_reg[depth] = 0;
+ 			node_pl011[depth] = 0;
+ 			node_dwc3[depth] = 0;
+@@ -614,6 +702,9 @@
+ 			addr_cells[depth + 1] = 2;
+ 			size_cells[depth + 1] = 1;
+ 		} else if (token == FDT_END_NODE) {
++			if (depth == 2 && zap_node && (node_off[depth] || zap_fields != (ZAP_POOL | ZAP_NO_MAP | ZAP_REG))) {
++				fail("invalid ZAP reservation", zap_fields);
++			}
+ 			if (depth >= 0 && node_pl011[depth] && duet_config.uart_base == 0) {
+ 				duet_config.uart_base = node_reg[depth];
+ 			}
+@@ -622,6 +713,10 @@
+ 			}
+ 			if (depth >= 0 && node_ufs[depth] && !node_off[depth] && node_reg[depth] && ufs_hc == 0) {
+ 				ufs_hc = node_reg[depth];
++			}
++			if ((duet_config.flags & DUET_CEPHEUS_GPU) && cepheus_drv2_node(depth, names) &&
++			    (node_off[depth] || addr_cells[depth] != 1 || size_cells[depth] != 1)) {
++				cepheus_drv2_invalid = true;
+ 			}
+ 			depth--;
+ 		} else if (token == FDT_PROP) {
+@@ -634,6 +729,45 @@
+ 			p += 8 + (((uint64_t)len + 3) & ~3ULL);
+ 			if (depth < 0) {
+ 				continue;
++			}
++			/* Check the actual ABL tree before advertising either page to RX2.
++			 * The ordinary reserved-memory parser below still excludes its reg. */
++			if (depth == 2 && zap_node) {
++				unsigned field = 0;
++				if (bytes_same(prop, "compatible", sizeof("compatible"))) {
++					if (len != sizeof("removed-dma-pool") || !bytes_same(value, "removed-dma-pool", len)) {
++						fail("wrong ZAP pool", len);
++					}
++					field = ZAP_POOL;
++				} else if (bytes_same(prop, "no-map", sizeof("no-map"))) {
++					if (len != 0) {
++						fail("invalid ZAP no-map", len);
++					}
++					field = ZAP_NO_MAP;
++				} else if (bytes_same(prop, "reg", sizeof("reg"))) {
++					if (addr_cells[depth] != 2 || size_cells[depth] != 2 || len != 16 ||
++					    cells(value, 2) != CEPHEUS_ZAP_BASE || cells(value + 8, 2) != CEPHEUS_ZAP_END - CEPHEUS_ZAP_BASE) {
++						fail("wrong ZAP address or size", len);
++					}
++					field = ZAP_REG;
++				} else if (bytes_same(prop, "reusable", sizeof("reusable")) ||
++				    (bytes_same(prop, "status", sizeof("status")) && !(len == 5 && bytes_same(value, "okay", 5)) &&
++				     !(len == 3 && bytes_same(value, "ok", 3)))) {
++					fail("ZAP reservation unavailable", len);
++				}
++				if (zap_fields & field) {
++					fail("duplicate ZAP property", field);
++				}
++				zap_fields |= field;
++			}
++			if (duet_config.flags & DUET_CEPHEUS_GPU) {
++				if (depth == 0 && bytes_same(prop, "model", sizeof("model"))) {
++					++cepheus_models;
++					if (len != sizeof("CEPHEUS") || !bytes_same(value, "CEPHEUS", len))
++						cepheus_drv2_invalid = true;
++				}
++				if (cepheus_drv2_node(depth, names))
++					cepheus_drv2_property(prop, value, len);
+ 			}
+ 			if (bytes_same(prop, "#address-cells", 15)) {
+ 				addr_cells[depth + 1] = be32(value);
+@@ -691,6 +825,10 @@
+ 		} else if (token == FDT_NOP) {
+ 			continue;
+ 		} else {
++			if ((duet_config.flags & DUET_CEPHEUS_GPU) && (token != FDT_END || depth != -1 || zap_nodes != 1 ||
++			    !psci_there || psci_hvc || (duet_config.flags & DUET_IN_RAMDISK))) {
++				fail("cepheus needs ABL, ZAP and PSCI SMC", zap_nodes);
++			}
+ 			break;                  /* FDT_END, or a tree that is not whole */
+ 		}
+ 	}
+@@ -774,6 +912,9 @@
+ 
+ static uint64_t page_attrs(uint64_t base, uint64_t end)
+ {
++	if (cepheus_zap_overlaps(base, end)) {
++		return 0;
++	}
+ 	if (is_usable(base, end)) {
+ 		return ATTR_WB | PTE_ISH | PTE_AF;
+ 	}
+@@ -792,7 +933,7 @@
+ 
+ 	for (uint64_t g = 0; g < 512; g++) {
+ 		uint64_t gb = g * GiB;
+-		if (!touches_ram(gb, gb + GiB) && !in_fb(gb, gb + GiB)) {
++		if (!cepheus_zap_overlaps(gb, gb + GiB) && !touches_ram(gb, gb + GiB) && !in_fb(gb, gb + GiB)) {
+ 			if (gb < 4 * GiB) {     /* the peripherals' registers: below the RAM on every phone */
+ 				l1[g] = gb | ATTR_DEVICE | PTE_AF | PTE_XN | 1;
+ 			}
+@@ -802,9 +943,10 @@
+ 		l1[g] = (uint64_t)(uintptr_t)l2 | 3;
+ 		for (uint64_t b = 0; b < 512; b++) {
+ 			uint64_t block = gb + b * 2 * MiB, end = block + 2 * MiB;
+-			if (is_usable(block, end)) {
++			int zap = cepheus_zap_overlaps(block, end);
++			if (!zap && is_usable(block, end)) {
+ 				l2[b] = block | ATTR_WB | PTE_ISH | PTE_AF | 1;
+-			} else if (!touches_ram(block, end) && !in_fb(block, end)) {
++			} else if (!zap && !touches_ram(block, end) && !in_fb(block, end)) {
+ 				l2[b] = block | ATTR_DEVICE | PTE_AF | PTE_XN | 1;
+ 			} else {
+ 				/* a block partly free, partly reserved, or the screen's: page by page */
+@@ -861,9 +1003,11 @@
+ 	memset(&map[i], 0, sizeof(map[i]));
+ 	map[i].type = type;
+ 	map[i].physical_start = base;
+-	map[i].virtual_start = base;
+ 	map[i].pages = pages;
+-	map[i].attribute = EFI_MEMORY_WB;
++	if (type != EfiReservedMemoryType || !(duet_config.flags & DUET_CEPHEUS_GPU)) {
++		map[i].virtual_start = base;
++		map[i].attribute = EFI_MEMORY_WB;
++	}
+ 	map_count++;
+ 	map_key++;
+ }
+@@ -934,6 +1078,15 @@
+ /* the free memory there is, as the map's conventional memory, and what is in use carved from it */
+ static void map_build(const uint8_t *dtb, uint8_t *base, uint64_t image_bytes)
+ {
++	if (duet_config.flags & DUET_CEPHEUS_GPU) {
++		/* Preserve the hole in usable[] and in the page tables. The EFI entry
++		 * describes physical ownership only, without a VA or cache attributes. */
++		if (map_count + usable_count + 1 > MAX_DESCRIPTORS) {
++			fail("no room for the ZAP descriptor", usable_count);
++		}
++		map_insert(CEPHEUS_ZAP_BASE, (CEPHEUS_ZAP_END - CEPHEUS_ZAP_BASE) / PAGE, EfiReservedMemoryType);
++		cepheus_zap_ready = 1;
++	}
+ 	for (unsigned i = 0; i < usable_count; i++) {
+ 		map_insert(usable[i].base, (usable[i].end - usable[i].base) / PAGE, EfiConventionalMemory);
+ 	}
+@@ -1451,6 +1604,10 @@
+ 	uint8_t *u = ufs_ucd;
+ 	uint32_t n = 0;
+ 
++	if ((duet_config.flags & DUET_CEPHEUS_GPU) &&
++	    (dir != UFS_IN || cdb_len != 10 || (cdb[0] != 0x25 && cdb[0] != 0x28)))
++		return EFI_WRITE_PROTECTED;
++
+ 	if (ufs_list == NULL || ufs_dead || (ufs_rd(UFS_UTRLRSR) & 1) == 0 || (ufs_rd(UFS_UTRLDBR) & 1)) {
+ 		return EFI_DEVICE_ERROR;
+ 	}
+@@ -1579,7 +1736,7 @@
+ 
+ static efi_status ufs_write_blocks(efi_block_io *self, uint32_t media_id, uint64_t lba, uint64_t size, void *buffer)
+ {
+-	if (!UFS_WRITES) {
++	if (!UFS_WRITES || (duet_config.flags & DUET_CEPHEUS_GPU)) {
+ 		return EFI_WRITE_PROTECTED;
+ 	}
+ 	return ufs_io(self, media_id, lba, size, buffer, 1);
+@@ -1587,6 +1744,9 @@
+ 
+ static efi_status ufs_flush_blocks(efi_block_io *self)
+ {
++	if (duet_config.flags & DUET_CEPHEUS_GPU) {
++		return EFI_SUCCESS;    /* This profile never has dirty blocks to flush. */
++	}
+ 	uint8_t cdb[10];
+ 
+ 	ufs_cdb10(cdb, 0x35, 0, 0);
+@@ -1795,7 +1955,7 @@
+ 		u->lun = lun;
+ 		u->media.media_id = 1;
+ 		u->media.present = 1;
+-		u->media.read_only = !UFS_WRITES;
++		u->media.read_only = !UFS_WRITES || (duet_config.flags & DUET_CEPHEUS_GPU);
+ 		u->media.block_size = bs;
+ 		u->media.io_align = 1;
+ 		u->media.last_block = last;
+@@ -2303,9 +2463,14 @@
+ 	(void)status;
+ 	uint64_t fn = type == 2 ? 0x84000008 /* SYSTEM_OFF */ : 0x84000009 /* SYSTEM_RESET */;
+ 
+-	puts_(type == 2 ? "OpenDuet: power off asked\n" : "OpenDuet: reset asked\n");
++	/* RX2 uses an EFI cold reset for lease expiry and ambiguous ARC reads.
++	 * No UART or display work may delay the reset on this path. */
++	int immediate = (duet_config.flags & DUET_CEPHEUS_GPU) && cepheus_zap_ready && type == 0;
++	if (!immediate) {
++		puts_(type == 2 ? "OpenDuet: power off asked\n" : "OpenDuet: reset asked\n");
++	}
+ 	/* (reset data "now": asked by somebody who is looking, so nothing is kept on the screen to be read) */
+-	if (uart == NULL && screen_there() && !(size == 4 && data != NULL && ((const char *)data)[0] == 'n' && ((const char *)data)[1] == 'o' && ((const char *)data)[2] == 'w')) {
++	if (!immediate && uart == NULL && screen_there() && !(size == 4 && data != NULL && ((const char *)data)[0] == 'n' && ((const char *)data)[1] == 'o' && ((const char *)data)[2] == 'w')) {
+ 		/* (no serial port: the screen, the loader's last lines on it, kept a minute to be read before it goes) */
+ 		show_text("The loader asked for a restart", SPLASH_WHITE);
+ 		for (unsigned n = 1; n <= KEPT_LINES; n++) {
+@@ -2859,6 +3024,56 @@
+ 	r[DWC3_GEVNTADRHI / 4] = 0;
+ }
+ 
++/* The pinned USB recipe is the only external register script run by this UEFI.
++ * Refuse to hand DRV2 over if the recipe can touch any of the APPS RSC banks. */
++static bool cepheus_drv2_usb_safe(const uint8_t *entry, uint32_t size)
++{
++	if (!entry || !usb_recipe_good(entry, size))
++		return false;
++	const struct usb_recipe *recipe = (const struct usb_recipe *)entry;
++	const struct usb_step *steps = (const struct usb_step *)(entry + sizeof(*recipe));
++	for (uint32_t index = 0; index < recipe->count; ++index) {
++		if (steps[index].address >= 0x18200000 && steps[index].address < 0x18240000)
++			return false;
++	}
++	return true;
++}
++
++static bool cepheus_drv2_start(void)
++{
++	if (!cepheus_zap_ready || cepheus_models != 1 || cepheus_drv2_nodes != 1 ||
++	    cepheus_drv2_fields != 0xf || cepheus_drv2_invalid) {
++		say("cepheus DRV2: device tree or reserve differs", cepheus_drv2_fields);
++		return false;
++	}
++	bool ready = cepheus_drv2_sample(&cepheus_drv2_io, &cepheus_drv2_early);
++	say("cepheus ZAP: EFI reserved base", CEPHEUS_ZAP_BASE);
++	say("cepheus ZAP: EFI reserved bytes", CEPHEUS_ZAP_END - CEPHEUS_ZAP_BASE);
++	say("cepheus DRV2: early controller ID", cepheus_drv2_early.id);
++	say("cepheus DRV2: early controller geometry", cepheus_drv2_early.geometry);
++	say("cepheus DRV2: early IRQ enable", cepheus_drv2_early.irq_enable);
++	say("cepheus DRV2: early IRQ pending", cepheus_drv2_early.irq_status);
++	say("cepheus DRV2: early ACTIVE idle", ready);
++	return ready;
++}
++
++static void cepheus_drv2_publish(void)
++{
++	static const efi_guid guid = {
++		0x16b04d71, 0x6bb8, 0x4419, {0x9e, 0xcb, 0xdf, 0xa4, 0xb4, 0x57, 0xe8, 0x14}
++	};
++	uint32_t irq = 0;
++	enum cepheus_drv2_result result = cepheus_drv2_adopt(&cepheus_drv2_io, &cepheus_drv2_early,
++	    &cepheus_drv2_trace, &irq);
++	say("cepheus DRV2: ownership probe", result);
++	if (result != CEPHEUS_DRV2_READY) {
++		return;
++	}
++	say("cepheus DRV2: verified IRQ enable", irq);
++	efi_status status = bs_install_configuration_table(&guid, &cepheus_drv2_trace);
++	say("cepheus DRV2: EFI handoff", status);
++}
++
+ /* --- the start ------------------------------------------------------------------------------------------------- */
+ void duet_main(const uint8_t *dtb, uint8_t *base)
+ {
+@@ -2866,6 +3081,7 @@
+ 	uint64_t image_bytes = (uint64_t)(_image_end - _head);
+ 	const uint8_t *payload = NULL;
+ 	uint64_t payload_size = 0;
++	bool cepheus_owner = false;
+ 
+ 	started_count = READ_SYSREG(CNTVCT_EL0);
+ 	if (be32(dtb) == 0xd00dfeed && be32(dtb + 4) <= TREE_MOST) {
+@@ -2875,6 +3091,9 @@
+ 		screen_from_tree();
+ 	}
+ 	screen_from_layers();
++	if ((c->flags & DUET_CEPHEUS_GPU) && in_fb(CEPHEUS_ZAP_BASE, CEPHEUS_ZAP_END)) {
++		fail("display overlaps ZAP", c->fb_base);
++	}
+ 	screen_start();
+ 	step();                                 /* 1: it runs, and the screen is where it was said to be */
+ 	if (be32(dtb) != 0xd00dfeed) {
+@@ -2939,6 +3158,9 @@
+ 		uint32_t usb_size = 0;
+ 		const uint8_t *usb = payload ? payload_entry(payload, "usb-driver", &usb_size) : NULL;
+ 
++		if ((c->flags & DUET_CEPHEUS_GPU) && !cepheus_drv2_usb_safe(usb, usb_size))
++			fail("cepheus GPU image has no safe USB recipe", usb_size);
++
+ 		if (usb_off_already(usb, usb_size)) {
+ 			say("USB controller: nobody left it on", usb_dwc3);
+ 		} else {
+@@ -2957,6 +3179,16 @@
+ 		}
+ 		subtract(reserved[i].base, reserved[i].end);
+ 	}
++	if (c->flags & DUET_CEPHEUS_GPU) {
++		/* The range list has a fixed capacity. Check the allocator separately
++		 * from the no-map rule, including when a split could not be recorded. */
++		subtract(CEPHEUS_ZAP_BASE, CEPHEUS_ZAP_END);
++		for (unsigned i = 0; i < usable_count; i++) {
++			if (cepheus_zap_overlaps(usable[i].base, usable[i].end)) {
++				fail("ZAP still allocatable", usable[i].base);
++			}
++		}
++	}
+ 	/* (the screen, where the tree does not reserve it: nobody's memory) */
+ 	if (c->fb_base) {
+ 		subtract(c->fb_base, c->fb_base + (uint64_t)c->fb_stride * c->fb_height * (c->fb_bpp / 8));
+@@ -2974,6 +3206,9 @@
+ 	say("MMU on, page tables", tables_used);
+ 
+ 	map_build(dtb, base, image_bytes);
++	if (c->flags & DUET_CEPHEUS_GPU) {
++		cepheus_owner = cepheus_drv2_start();
++	}
+ 	if (payload) {
+ 		uint64_t to = c->payload_base, to_end = c->payload_base + c->payload_max;
+ 		uint64_t me = (uint64_t)(uintptr_t)base, me_end = me + image_bytes;
+@@ -3007,6 +3242,14 @@
+ 		uint32_t usb_size = 0;
+ 		const uint8_t *usb = payload_entry(payload, "usb-driver", &usb_size);
+ 		usb_find(usb, usb_size);
++		if (cepheus_owner && cepheus_drv2_usb_safe(usb, usb_size)) {
++			uint32_t platform_size = 0;
++			const uint8_t *platform = payload_entry(payload, "platform", &platform_size);
++			if (platform && platform_size == sizeof("cepheus") &&
++			    bytes_same(platform, "cepheus", platform_size)) {
++				cepheus_drv2_publish();
++			}
++		}
+ 	}
+ 
+ 	uint32_t loader_size = 0;
+--- /dev/null
++++ b/boot/opencore/Platform/OpenDuet/cepheus-drv2.h
+@@ -0,0 +1,119 @@
++/* SPDX-License-Identifier: MIT */
++#ifndef OPENDUET_CEPHEUS_DRV2_H
++#define OPENDUET_CEPHEUS_DRV2_H
++
++#include <stdint.h>
++#include <stdbool.h>
++
++#define CEPHEUS_RSC_LEASE 1
++#include "cepheus-rsc-trace.h"
++#undef CEPHEUS_RSC_LEASE
++
++enum {
++    CEPHEUS_DRV2_BASE = 0x18220000,
++    CEPHEUS_DRV2_GEOMETRY = 0x800c8104u,
++    CEPHEUS_DRV2_ID = 0x00010700,
++    CEPHEUS_TCS_BASE = CEPHEUS_DRV2_BASE + 0xd00,
++    CEPHEUS_TCS_STRIDE = 0x2a0,
++    CEPHEUS_TCS_IRQ_ENABLE = CEPHEUS_TCS_BASE,
++    CEPHEUS_TCS_IRQ_STATUS = CEPHEUS_TCS_BASE + 4,
++    CEPHEUS_ACTIVE_MASK = 3,
++    CEPHEUS_ARC_READ_IRQ = 2,
++};
++
++struct cepheus_drv2_snapshot {
++    uint32_t id, geometry, irq_enable, irq_status;
++    uint32_t status[2], command[2], control[2];
++};
++
++struct cepheus_drv2_io {
++    int (*read)(uint64_t, uint32_t *);
++    void (*write)(uint64_t, uint32_t);
++};
++
++enum cepheus_drv2_result {
++    CEPHEUS_DRV2_READY = 1,
++    CEPHEUS_DRV2_BUSY,
++    CEPHEUS_DRV2_CHANGED,
++    CEPHEUS_DRV2_IRQ_FAILED,
++};
++
++_Static_assert(sizeof(struct cepheus_rsc_trace) == 224, "RX2 DRV2 trace ABI");
++
++static bool
++cepheus_drv2_read(const struct cepheus_drv2_io *io, struct cepheus_drv2_snapshot *s)
++{
++    if (!io->read(CEPHEUS_DRV2_BASE, &s->id) || s->id != CEPHEUS_DRV2_ID ||
++        !io->read(CEPHEUS_DRV2_BASE + 0xc, &s->geometry) || s->geometry != CEPHEUS_DRV2_GEOMETRY ||
++        !io->read(CEPHEUS_TCS_IRQ_ENABLE, &s->irq_enable) ||
++        !io->read(CEPHEUS_TCS_IRQ_STATUS, &s->irq_status))
++        return false;
++    for (unsigned index = 0; index < 2; ++index) {
++        uint64_t slot = CEPHEUS_TCS_BASE + CEPHEUS_TCS_STRIDE * index;
++        if (!io->read(slot + 0x14, &s->control[index]) ||
++            !io->read(slot + 0x18, &s->status[index]) ||
++            !io->read(slot + 0x1c, &s->command[index]))
++            return false;
++    }
++    return true;
++}
++
++static bool
++cepheus_drv2_idle(const struct cepheus_drv2_snapshot *s)
++{
++    return s->id == CEPHEUS_DRV2_ID && s->geometry == CEPHEUS_DRV2_GEOMETRY &&
++        (s->irq_status & CEPHEUS_ACTIVE_MASK) == 0 &&
++        (s->irq_enable & ~(uint32_t)CEPHEUS_ACTIVE_MASK) == 0 &&
++        s->status[0] == 1 && s->status[1] == 1 && !s->command[0] && !s->command[1] &&
++        !s->control[0] && !s->control[1];
++}
++
++static bool
++cepheus_drv2_sample(const struct cepheus_drv2_io *io, struct cepheus_drv2_snapshot *s)
++{
++    struct cepheus_drv2_snapshot second;
++    return cepheus_drv2_read(io, s) && cepheus_drv2_idle(s) &&
++        cepheus_drv2_read(io, &second) && cepheus_drv2_idle(&second) &&
++        s->irq_enable == second.irq_enable && s->irq_status == second.irq_status;
++}
++
++static struct cepheus_rsc_sample
++cepheus_drv2_trace_sample(const struct cepheus_drv2_snapshot *s)
++{
++    return (struct cepheus_rsc_sample) {
++        .present = 1, .id = s->id, .geometry = s->geometry,
++        .status = {s->status[0], s->status[1]}, .enable = {s->command[0], s->command[1]},
++        .end_status = {s->status[0], s->status[1]}, .end_enable = {s->command[0], s->command[1]},
++    };
++}
++
++static enum cepheus_drv2_result
++cepheus_drv2_adopt(const struct cepheus_drv2_io *io, const struct cepheus_drv2_snapshot *early,
++                  struct cepheus_rsc_trace *trace, uint32_t *irq)
++{
++    struct cepheus_drv2_snapshot before, after;
++    if (!cepheus_drv2_idle(early) || !cepheus_drv2_sample(io, &before))
++        return CEPHEUS_DRV2_BUSY;
++    if (early->irq_enable != before.irq_enable || early->irq_status != before.irq_status)
++        return CEPHEUS_DRV2_CHANGED;
++
++    /* Only the IRQ for RX2's ACTIVE READ slot needs enabling. No TCS command
++     * registers, WAKE/SLEEP queues or pre-existing rail votes are changed. */
++    const uint32_t desired = before.irq_enable | CEPHEUS_ARC_READ_IRQ;
++    if (desired != before.irq_enable)
++        io->write(CEPHEUS_TCS_IRQ_ENABLE, desired);
++    if (!cepheus_drv2_sample(io, &after) || after.irq_enable != desired ||
++        after.irq_status != before.irq_status)
++        return CEPHEUS_DRV2_IRQ_FAILED;
++
++    *irq = after.irq_enable;
++    *trace = (struct cepheus_rsc_trace) {
++        .magic = CEPHEUS_RSC_MAGIC, .size = sizeof(*trace), .probes = 1,
++        .sample = {[RSC_BOARD] = cepheus_drv2_trace_sample(early),
++                   [RSC_PROBE] = cepheus_drv2_trace_sample(&before),
++                   [RSC_EFI] = cepheus_drv2_trace_sample(&after)},
++        .lease_abi = CEPHEUS_RSC_LEASE_ABI,
++    };
++    return CEPHEUS_DRV2_READY;
++}
++#endif
+--- /dev/null
++++ b/boot/opencore/Platform/OpenDuet/cepheus-rsc-trace.h
+@@ -0,0 +1,25 @@
++/* SPDX-License-Identifier: MIT */
++#ifndef CEPHEUS_RSC_TRACE_H
++#define CEPHEUS_RSC_TRACE_H
++
++#define CEPHEUS_RSC_GUID_FIELDS 0x16b04d71, 0x6bb8, 0x4419, 0x9e, 0xcb, 0xdf, 0xa4, 0xb4, 0x57, 0xe8, 0x14
++#define CEPHEUS_RSC_MAGIC 0x32534352u
++#define CEPHEUS_RSC_LEASE_ABI 0x314c5241u
++
++enum cepheus_rsc_point { RSC_BOARD, RSC_PROBE, RSC_SEND, RSC_EFI, RSC_POINTS };
++
++struct cepheus_rsc_sample {
++    uint32_t present, id, geometry;
++    uint32_t status[2], enable[2], end_status[2], end_enable[2];
++};
++
++struct cepheus_rsc_trace {
++    uint32_t magic, size, probes, send_calls, triggers;
++    struct cepheus_rsc_sample sample[RSC_POINTS];
++    uint32_t preflight_calls, preflight_expected_addr, preflight_addr, preflight_result;
++#ifdef CEPHEUS_RSC_LEASE
++    uint32_t lease_abi, lease, lease_blocked;
++#endif
++};
++
++#endif

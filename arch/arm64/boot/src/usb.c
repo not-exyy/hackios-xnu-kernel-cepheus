@@ -153,6 +153,7 @@ usb_read_command(char *cmd, unsigned capacity)
 {
 	uint64_t now = READ_SYSREG(CNTVCT_EL0), freq = READ_SYSREG(CNTFRQ_EL0);
 	usb_device_event_data data = {0};
+	if (running_live) { watch_stage(WATCH_USB_EVENT, 0); }
 	uint32_t msg = usb_event(&data);
 	if (msg == UsbDeviceEventDeviceStateChange) { return 0; }
 	if (msg == UsbDeviceEventTransferNotification && data.transfer.endpoint_index == USB_EP_OUT &&
@@ -163,6 +164,11 @@ usb_read_command(char *cmd, unsigned capacity)
 		if (data.transfer.status == UsbDeviceTransferStatusCompleteOK && n > 0 && n < capacity && usb_cmd_buf[usb_cmd_slot][0]) {
 			memcpy(cmd, usb_cmd_buf[usb_cmd_slot], n);
 			cmd[n] = 0;
+			if (running_live) {
+				uint32_t detail = 0;
+				memcpy(&detail, cmd, n < sizeof(detail) ? n : sizeof(detail));
+				watch_stage(WATCH_USB_COMMAND, detail);
+			}
 			usb_last_rx_state = usb_cmd_state;
 			usb_last_rx_ms = (now - usb_cmd_since) * 1000 / freq;
 			usb_connected = 1;
@@ -188,6 +194,7 @@ usb_read_command(char *cmd, unsigned capacity)
 	/* After the first configuration, let Send test readiness if a subsequent
 	 * Connected notification was lost. Back off while the cable is absent. */
 	memset(usb_cmd_buf[usb_cmd_slot], 0, capacity);
+	if (running_live) { watch_stage(WATCH_USB_RX, 0); }
 	if (EFI_ERROR(USB->send(USB_EP_OUT, 511, usb_cmd_buf[usb_cmd_slot]))) {
 		usb_errors++;
 		usb_retry_at = now + (usb_connected ? freq / 4 : freq);
@@ -210,6 +217,7 @@ usb_wait(uint8_t endpoint, const void *buffer, uint64_t limit)
 	uint64_t freq = READ_SYSREG(CNTFRQ_EL0), began = READ_SYSREG(CNTVCT_EL0);
 	for (;;) {
 		usb_device_event_data data = {0};
+		if (running_live) { watch_stage(WATCH_USB_WAIT, endpoint); }
 		uint32_t msg = usb_event(&data);
 		if (msg == UsbDeviceEventDeviceStateChange) {
 			usb_abort(endpoint);
@@ -228,6 +236,7 @@ usb_wait(uint8_t endpoint, const void *buffer, uint64_t limit)
 		if (running_live && block_enabled) { block_poll(); }
 		if (now - last_pet > freq) {
 			last_pet = now;
+			if (running_live) { watch_stage(WATCH_USB_WDT, 0); }
 			wdt_pet();
 		}
 	}

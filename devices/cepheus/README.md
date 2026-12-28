@@ -1,14 +1,18 @@
-# Xiaomi Mi 9 (`cepheus`)
+# Xiaomi Mi 9 (cepheus)
 
-В отдельных аппаратных прогонах подтверждены композиция CoreAnimation на Adreno 640, физический тач FTM5, кнопки, регулировка яркости Samsung EA8076 и сохранение `/private/var` в двух слотах UFS. Для звука проверен тракт ADSP и усилителя CS35L41, слышимый вывод пока не подтверждён. Wi-Fi и модем остаются без подтверждённой поддержки. Профиль записи UFS привязан к GPT и геометрии раздела `darwin` тестового телефона.
+The [board](board.dts) and [SM8150 layout](soc.dtsi) target the Mi 9. Storage writes are disabled by default.
 
-- [`board.dts`](board.dts) и [`soc.dtsi`](soc.dtsi) описывают плату и SM8150.
-- [`a640/`](a640/) содержит профили сборки и код диагностики GPU, тача, звука и USB.
-- [`uboot/`](uboot/) содержит исходные изменения U-Boot. [Патч UEFI](uefi-xnup-ram.patch) рассчитан на [Mu-Silicium `e51cd877e31c`](https://github.com/Project-Silicium/Mu-Silicium/commit/e51cd877e31c8fbb322032dc4cb6715e83d25ad3) и сопровождается [лицензией исходного проекта](uefi-LICENSE).
+- [Status and limitations](../../guide/English/status.md)
+- [Build requirements](../../guide/English/building.md)
+- [Camera, Adreno, touch and audio](nabu/README.md)
+- [OpenPick](picker/README.md)
+- [Private UFS profile](STORAGE.md)
+- [U-Boot](uboot/README.md)
+- [Live verification](../../guide/English/verify.md)
 
-`build-ram.sh`, `boot-ufs.py` и средства из `a640/` используют подготовленные локальные комплекты. Готовые комплекты и журналы в репозиторий не входят. Для сценариев возврата в штатный Fastboot укажите `FASTBOOT_SERIAL` тестового телефона.
+The [UEFI patch](uefi-xnup-ram.patch) targets [Mu-Silicium e51cd87](https://github.com/Project-Silicium/Mu-Silicium/commit/e51cd877e31c8fbb322032dc4cb6715e83d25ad3). See its [licence](uefi-LICENSE).
 
-Для сборки ядра с профилем Adreno 640 на Linux настройте iPhoneOS SDK и LLVM по [инструкции XNU](../../Documentation/building.md). Укажите локальный каталог прошивки из `a640-stock.py`.
+For a common-tree kernel build, follow the [XNU instructions](../../Documentation/building.md) and supply the firmware listed in the [stock manifest](a640-stock.json).
 
 ```sh
 A640_KERNEL_ONLY=1 A640_FIRMWARE=/path/to/firmware \

@@ -12,12 +12,17 @@ here = Path(__file__).resolve().parent
 src = Path(sys.argv[1]).resolve()
 if not __debug__:
     raise SystemExit('Run tests with assertions enabled')
-board = (here.parent / 'board.dts').read_text()
+sys.path.insert(0, str(here.parent))
+import ufs_var
+
+board = ufs_var.private_board()
 storage = re.search(r'storage\s*\{([^}]*)\}', board)[1]
 type_guid, unique_guid = [uuid.UUID(re.search(fr'{key}\s*=\s*"([^"]+)"', storage)[1]).bytes_le
                           for key in ('type-guid', 'unique-guid')]
 first, last = [int(re.search(fr'{key}\s*=\s*<(\d+)>', storage)[1]) for key in ('first-lba', 'last-lba')]
 expected = struct.pack('<16s16sQQQ72s', type_guid, unique_guid, first, last, 0, 'darwin'.encode('utf-16le'))
+assert expected == ufs_var.GPT_RECORD
+assert (src/'include/cepheus-ufs-profile.h').read_bytes() == ufs_var.provider_header().encode()
 header = src/'include/cepheus-var-provider.h'
 assert header.read_bytes() == (here/'ufs-var-provider.h').read_bytes()
 subprocess.run([sys.executable, here.parent/'uboot/test-policy.py', src], check=True)
@@ -51,7 +56,7 @@ typedef uint64_t u64, efi_uintn_t;
 typedef uint32_t u32, lbaint_t;
 enum { UCLASS_SCSI=1, UCLASS_BLK, UCLASS_PARTITION, PART_TYPE_EFI, PARTITION_TYPE_GPT };
 struct udevice { int cls; void *data; struct udevice *parent; };
-struct blk_desc { int uclass_id, lun, target, blksz, lba, part_type; };
+struct blk_desc { int uclass_id, lun, target, blksz; u64 lba; int part_type; };
 struct disk_partition { u64 start, size, blksz; };
 struct disk_part { unsigned partnum; struct disk_partition gpt_part_info; };
 struct efi_partition_info { int type; struct { unsigned char gpt[128]; } info; };
@@ -65,8 +70,8 @@ code += defs + '\n#include "cepheus-var-provider.h"\n'
 code += function((src/'drivers/scsi/scsi.c').read_text(), 'static void scsi_setup_write_ext(')
 code += '\nstatic const unsigned char expected[] = {' + ','.join(map(str, expected)) + '};\n'
 code += r'''
-static struct blk_desc desc = { UCLASS_SCSI,0,0,4096,14026752,PART_TYPE_EFI };
-static struct disk_part part = {32,{5637632,8389115,4096}};
+static struct blk_desc desc = { UCLASS_SCSI,0,0,4096,CEPHEUS_DISK_LAST+1,PART_TYPE_EFI };
+static struct disk_part part = {32,{VAR_DISK_FIRST,CEPHEUS_DARWIN_BLOCKS,4096}};
 static struct udevice ctl = {UCLASS_SCSI, NULL, NULL}, blk = {UCLASS_BLK,&desc,&ctl}, child = {UCLASS_PARTITION,&part,&blk};
 static struct efi_disk_obj disk = {{&child},{PARTITION_TYPE_GPT,{{0}}}};
 static unsigned char buffer[4096] __attribute__((aligned(4096)));
@@ -92,7 +97,7 @@ enum { EFI_SUCCESS, EFI_WRITE_PROTECTED, EFI_INVALID_PARAMETER, EFI_MEDIA_CHANGE
 #define EFI_EXIT(r) (r)
 struct media { bool read_only, logical_partition, media_present; u64 block_size, last_block, io_align, media_id; };
 struct efi_block_io { struct media *media; };
-static struct media media = {false,true,true,4096,8389114,4096,1};
+static struct media media = {false,true,true,4096,CEPHEUS_DARWIN_BLOCKS-1,4096,1};
 static struct efi_block_io io = {&media};
 static int efi_disk_rw_blocks(struct efi_block_io *s, u32 id, u64 lba, u64 size, void *p, int op) {
     assert(s==&io && id==1 && op==EFI_DISK_WRITE);
@@ -106,7 +111,7 @@ static bool consume(const struct scsi_cmd *c) {
     assert(!var_request.controller);
     var_request.controller=&ctl;
     var_request.buffer=buffer;
-    var_request.physical=7734784;
+    var_request.physical=VAR_DISK_FIRST+VAR_SLOT_FIRST;
     var_request.bytes=4096;
     bool ok=cepheus_var_consume(&ctl,c);
     assert(!var_request.controller);
@@ -123,11 +128,11 @@ int main(void) {
     }
 #define REFUSE(field, value) do { __typeof__(field) was=(field); (field)=(value); assert(req(low,4096)); (field)=was; } while(0)
     REFUSE(desc.lun,1); REFUSE(desc.target,1); REFUSE(desc.uclass_id,UCLASS_BLK);
-    REFUSE(desc.lba,14026753); REFUSE(desc.blksz,512); REFUSE(desc.part_type,0);
-    REFUSE(disk.info.type,0); REFUSE(part.partnum,31); REFUSE(part.gpt_part_info.start,5637633);
-    REFUSE(part.gpt_part_info.size,8389114); REFUSE(part.gpt_part_info.blksz,512);
+    REFUSE(desc.lba,CEPHEUS_DISK_LAST); REFUSE(desc.blksz,512); REFUSE(desc.part_type,0);
+    REFUSE(disk.info.type,0); REFUSE(part.partnum,31); REFUSE(part.gpt_part_info.start,VAR_DISK_FIRST+1);
+    REFUSE(part.gpt_part_info.size,CEPHEUS_DARWIN_BLOCKS-1); REFUSE(part.gpt_part_info.blksz,512);
     REFUSE(disk.header.dev,&blk); REFUSE(media.read_only,true); REFUSE(media.logical_partition,false);
-    REFUSE(media.media_present,false); REFUSE(media.last_block,8389115); REFUSE(media.block_size,512);
+    REFUSE(media.media_present,false); REFUSE(media.last_block,CEPHEUS_DARWIN_BLOCKS); REFUSE(media.block_size,512);
     assert(efi_disk_write_blocks(&io,2,low,4096,buffer));
     assert(efi_disk_write_blocks(&io,1,low,4096,buffer+1));
     assert(efi_disk_write_blocks(&io,1,low,4096,NULL));
@@ -142,13 +147,13 @@ int main(void) {
     for(mode=1;mode<=4;mode++) assert(req(low,4096) && !var_request.controller);
     assert(accepted==6);
     struct scsi_cmd c = {.dma_dir=DMA_TO_DEVICE, .datalen=4096, .pdata=buffer};
-    scsi_setup_write_ext(&c,7734784,1);
+    scsi_setup_write_ext(&c,VAR_DISK_FIRST+VAR_SLOT_FIRST,1);
     assert(!cepheus_var_consume(&ctl,&c));
     for (unsigned op=0;op<256;op++) for (unsigned flags=0;flags<256;flags++) {
         c.cmd[0]=op; c.cmd[1]=flags;
         assert(consume(&c)==(op==0x2a && flags==0x08));
     }
-    scsi_setup_write_ext(&c,7734784,1);
+    scsi_setup_write_ext(&c,VAR_DISK_FIRST+VAR_SLOT_FIRST,1);
     for(unsigned i=2;i<10;i++) for(unsigned v=0;v<256;v++) {
         struct scsi_cmd bad=c; bad.cmd[i]=v;
         assert(consume(&bad)==(c.cmd[i]==v));

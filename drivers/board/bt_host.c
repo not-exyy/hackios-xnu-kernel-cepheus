@@ -26,6 +26,7 @@
 #include <kern/clock.h>
 #include <kern/locks.h>
 #include <kern/thread.h>
+#include <kern/thread_call.h>
 #include <libkern/libkern.h>
 #include <miscfs/devfs/devfs.h>
 #include <pexpert/pexpert.h>
@@ -855,7 +856,7 @@ board_bt_start(const struct board_bt_controller *given)
 		nodes_remove();
 		return error;
 	}
-	if ((error = board_bt_publish()) != 0) {
+	if ((error = board_bt_publish(given->firmware_loaded ? given->address : NULL, given->baud)) != 0) {
 		(void)ctl_deregister(control);
 		control = NULL;
 		pipe_unmake();

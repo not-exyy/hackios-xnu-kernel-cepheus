@@ -300,6 +300,14 @@ config BT_WCN_UART
 	  bluetoothd through the registry, nodes, a Skywalk channel and a kernel control (board/bt_uart.c,
 	  board/bt_host.c, the board's "bluetooth-wcn-uart", bt=).
 
+config BT_CEPHEUS
+	bool "Xiaomi Mi 9 WCN3990 on GENI SE13"
+	depends on BT_WCN_UART
+	default n
+	help
+	  Build the SM8150 Cherokee transport instead of the generic UART.
+	  Off at boot unless bt=-1 (inspect) or bluetooth=1 (Mi 9 firmware).
+
 config BT_WCN6750
 	bool "A WCN6750's Bluetooth wired as redwood has it, and Darwin's side of it"
 	default y

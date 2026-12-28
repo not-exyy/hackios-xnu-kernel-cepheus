@@ -1121,6 +1121,16 @@ int hakios_metal_cb_generate_mipmaps(hakios_metal_cb* cb, hakios_metal_texture* 
 }
 
 namespace {
+// A direct binding needs no snapshot of the buffer table. Do this at the
+// runtime boundary so the A640 shader compiler and its cache key stay intact.
+bool bindSetsIfPresent(const std::vector<Resource>& resources, Bindings* bindings,
+                       std::vector<std::shared_ptr<const void>>* kept, std::string* why) {
+    for (const Resource& r : resources) {
+        if (r.argbufSet != ~0u) return bindArgumentBuffers(resources, bindings, kept, why);
+    }
+    return true;
+}
+
 // the dispatches' shared half: the bindings from the C tables, the dispatch itself (DO), and what has to live until
 // the GPU is done with it
 int dispatchWith(hakios_metal_cb* cb, hakios_metal_kernel* k, hakios_metal_buffer* const* buffers, const uint64_t* offsets, unsigned count,
@@ -1162,7 +1172,7 @@ int dispatchWith(hakios_metal_cb* cb, hakios_metal_kernel* k, hakios_metal_buffe
     // the members of its argument buffers, from what the sets hold, at the indices the front end gave them
     std::vector<std::shared_ptr<const void>> members;
     std::string whyMembers;
-    if (!bindArgumentBuffers(k->kernel->resources, &b, &members, &whyMembers)) {
+    if (!bindSetsIfPresent(k->kernel->resources, &b, &members, &whyMembers)) {
         failed(whyMembers);
         cb->cb->refuse(whyMembers);
         return -1;
@@ -1641,8 +1651,8 @@ int drawCommon(hakios_metal_cb* cb, hakios_metal_program* p, const struct hakios
     // both stages' argument-buffer members, from what the sets hold, at the indices the front end gave them
     std::vector<std::shared_ptr<const void>> members;
     std::string whyMembers;
-    if (!bindArgumentBuffers(p->program->vs->resources, &vsb, &members, &whyMembers) ||
-        !bindArgumentBuffers(p->program->fs->resources, &fsb, &members, &whyMembers)) {
+    if (!bindSetsIfPresent(p->program->vs->resources, &vsb, &members, &whyMembers) ||
+        !bindSetsIfPresent(p->program->fs->resources, &fsb, &members, &whyMembers)) {
         failed(whyMembers);
         cb->cb->refuse(whyMembers);
         return -1;

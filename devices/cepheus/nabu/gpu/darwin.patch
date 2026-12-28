@@ -1,0 +1,108 @@
+--- a/drivers/board/adreno.c
++++ b/drivers/board/adreno.c
+@@ -4232,6 +4232,70 @@
+ 	ring(0);
+ }
+ 
++/*
++ * Adapted 2026-12-24 for cepheus from hxfuxyy/iPadOS-nabu d625f98,
++ * drivers/board/adreno_a640.h (adreno_dcvs_next_level) and adreno.c.
++ * APSL-2.0. Use the existing CP timestamps, under the submission lock.
++ * Observe only. The native power lease owns the frequency and HFI.
++ */
++static struct {
++	uint64_t start, last, busy, peak;
++	unsigned down_windows;
++} a640_cp_load;
++
++static void
++a640_cp_observe(uint64_t begin, uint64_t end)
++{
++	/* Native cepheus exposes 257 MHz and optionally 345 MHz. The active
++	 * row is always the highest of these. Only consider existing rows. */
++	const uint64_t window = 1920000, frame = 86400; /* 100 ms, 4.5 ms at 19.2 MHz */
++	const uint64_t limit = 19200000 * 5; /* discard stale samples and long gaps */
++	if (!gpu_profile || gpu_profile->chip_id != 0x06040001 ||
++	    gpu_profile->speed_count < 2 || gpu_profile->speed_count > 3 ||
++	    gpu_profile->default_speed != gpu_profile->speed_count - 1 ||
++	    !core_khz || core_khz != gpu_profile->speeds[gpu_profile->default_speed].khz ||
++	    end <= begin || end - begin > limit) {
++		bzero(&a640_cp_load, sizeof(a640_cp_load));
++		return;
++	}
++	if (begin < a640_cp_load.last || end - a640_cp_load.start > limit) {
++		bzero(&a640_cp_load, sizeof(a640_cp_load));
++	}
++	if (!a640_cp_load.last) {
++		a640_cp_load.start = begin;
++	}
++	a640_cp_load.last = end;
++	a640_cp_load.busy += end - begin;
++	if (end - begin > a640_cp_load.peak) {
++		a640_cp_load.peak = end - begin;
++	}
++	uint64_t elapsed = end - a640_cp_load.start;
++	if (elapsed < window) {
++		return;
++	}
++
++	/* Nabu's 60% occupancy and peak tests scaled to the lower OPP.
++	 * Compare in ticks, without rounding or overflowing on long gaps. */
++	uint32_t low = gpu_profile->speeds[1].khz;
++	uint32_t hint = core_khz;
++	if (low && low < core_khz && a640_cp_load.busy * core_khz * 5 <= elapsed * low * 3 &&
++	    a640_cp_load.peak * core_khz <= frame * low) {
++		if (a640_cp_load.down_windows < 3) {
++			a640_cp_load.down_windows++;
++		}
++		if (a640_cp_load.down_windows == 3) {
++			hint = low;
++		}
++	} else {
++		a640_cp_load.down_windows = 0;
++	}
++	darwin_tl("tl: a640 cp window_us=%u busy_pct=%u peak_us=%u current_khz=%u hint_khz=%u\n",
++	    (unsigned)(elapsed * 10 / 192), (unsigned)(100 * a640_cp_load.busy / elapsed),
++	    (unsigned)(a640_cp_load.peak * 10 / 192), core_khz, hint);
++	a640_cp_load.start = end;
++	a640_cp_load.busy = a640_cp_load.peak = 0;
++}
++
+ /* Add up the times of the submissions the core has finished since this was last done. */
+ static void
+ gpu_times(void)
+@@ -4241,15 +4305,23 @@
+ 
+ 	to_memory(core_scratch.memory, 4096);
+ 	done = *(volatile uint32_t *)(core_scratch.memory + GPU_FENCE_AT);
++	const bool observe = a640_native_runtime_active && gpu_kept && gpu_log;
++	if (a640_native_runtime_active && (!observe || done - gpu_timed > GPU_TIMES)) {
++		bzero(&a640_cp_load, sizeof(a640_cp_load));
++	}
+ 	if (done - gpu_timed > GPU_TIMES) {
+ 		gpu_timed = done - GPU_TIMES;           /* (the older ones have been written over) */
+ 	}
+ 	while (gpu_timed != done) {
+ 		uint32_t slot = ++gpu_timed % GPU_TIMES;
+ 
+-		if (gpu_timed != 0 && times[2 * slot + 1] > times[2 * slot]) {
++		uint64_t begin = times[2 * slot], end = times[2 * slot + 1];
++		if (observe && gpu_timed != 0) {
++			a640_cp_observe(begin, end);
++		}
++		if (gpu_timed != 0 && end > begin) {
+ 			static const uint32_t under[6] = { 1920, 4800, 9600, 19200, 38400, 76800 };     /* (19.2 ticks a microsecond) */
+-			uint64_t ticks = times[2 * slot + 1] - times[2 * slot];
++			uint64_t ticks = end - begin;
+ 			unsigned by = 0;
+ 
+ 			if (gpu_log) {
+@@ -4257,7 +4329,7 @@
+ 				 * GPU's always-on counter (19.2 MHz, as the processor's; from another origin, some 21525 s from mach
+ 				 * time on redwood, so against iokit/Kernel/BoardGPU.cpp's tl: Q, when it was given, the gaps
+ 				 * between submissions are what compare) */
+-				darwin_tl("tl: q %u took %llu from %llu\n", gpu_timed, ticks * 10 / 192, times[2 * slot] * 10 / 192);
++				darwin_tl("tl: q %u took %llu from %llu\n", gpu_timed, ticks * 10 / 192, begin * 10 / 192);
+ 			}
+ 
+ 			while (by < 6 && ticks >= under[by]) {

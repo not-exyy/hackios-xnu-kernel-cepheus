@@ -162,6 +162,96 @@ count_fingers(uint32_t type, uint32_t finger)
 
 extern void hakios_cpufreq_hint(void);         /* board/cpufreq.c */
 
+/* Only the GPU worker consumes this clock. In touch-boost mode, publish
+ * sustained motion and clear the owner's hint on release. The queue mutex
+ * protects the per-contact state; the GPU reader takes no input locks. */
+uint64_t hakios_touch_last;
+
+static void
+a640_touch_activity(const struct hakios_touch *t)
+{
+	struct contact {
+		uint64_t began, first, since[2];
+		int32_t direction[2];
+		uint32_t x, y;
+		bool moved;
+	};
+	static struct contact slots[10]; /* FTM5 contact IDs 0..9 */
+	static uint32_t owner = 10;
+	static uint32_t enabled = 2;
+
+	if (enabled == 2) {
+		uint32_t arg = 0;
+		enabled = PE_parse_boot_argn("a640_touch_boost", &arg, sizeof(arg)) && arg == 1;
+	}
+	if (!enabled) {
+		__atomic_store_n(&hakios_touch_last, t->time, __ATOMIC_RELEASE);
+		return;
+	}
+	if (t->finger >= 10)
+		return;
+	struct contact *c = &slots[t->finger];
+	if (t->type == HAKIOS_TOUCH_DOWN || t->type == HAKIOS_TOUCH_UP) {
+		if (owner == t->finger) {
+			__atomic_store_n(&hakios_touch_last, 0, __ATOMIC_RELEASE);
+			owner = 10;
+		}
+		if (t->type == HAKIOS_TOUCH_UP && c->began && latency_lines()) {
+			uint64_t up, first = 0;
+			absolutetime_to_nanoseconds(t->time, &up);
+			if (c->first)
+				absolutetime_to_nanoseconds(c->first, &first);
+			hakios_tl("nabu-gate: finger=%u up=%llu first=%llu\n", t->finger,
+			    up / 1000, first / 1000);
+		}
+		c->first = 0;
+		c->direction[0] = c->direction[1] = 0;
+		c->began = t->type == HAKIOS_TOUCH_DOWN ? t->time : 0;
+		c->x = t->x;
+		c->y = t->y;
+		c->moved = false;
+		return;
+	}
+	if (t->type != HAKIOS_TOUCH_MOVE || !c->began || t->time <= c->began)
+		return;
+	/* Panel pixels, independent of the two normalization scales. */
+	const int32_t delta[2] = { (int32_t)t->x - (int32_t)c->x,
+	    (int32_t)t->y - (int32_t)c->y };
+	const uint32_t span[2] = { 1079, 2339 };
+	bool eligible = false;
+	for (unsigned axis = 0; axis < 2; ++axis) {
+		const int32_t d = delta[axis];
+		const uint32_t pixels = ((uint32_t)(d < 0 ? -d : d) * span[axis] + 32767) / 65535;
+		const int32_t sign = pixels < 24 ? 0 : (d < 0 ? -1 : 1);
+		if (sign != c->direction[axis]) {
+			c->direction[axis] = sign;
+			c->since[axis] = t->time;
+		}
+		/* Reject a short excursion at lift-off. A fast swipe can
+		 * qualify immediately once it clears 80 pixels. */
+		if (pixels >= 80) {
+			eligible = true;
+		} else if (pixels >= 48 && t->time > c->since[axis]) {
+			uint64_t held;
+			absolutetime_to_nanoseconds(t->time - c->since[axis], &held);
+			if (held >= 40000000)
+				eligible = true;
+		}
+	}
+	if (!c->moved) {
+		c->moved = true;
+		return;
+	}
+	uint64_t ns;
+	absolutetime_to_nanoseconds(t->time - c->began, &ns);
+	if (ns < 45000000 || !eligible)
+		return;
+	if (!c->first)
+		c->first = t->time;
+	owner = t->finger;
+	__atomic_store_n(&hakios_touch_last, t->time, __ATOMIC_RELEASE);
+}
+
 static void
 touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y, bool from_driver)
 {
@@ -186,19 +276,43 @@ touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y, bool from_dri
 	t->x = x > 65535 ? 65535 : x;
 	t->y = y > 65535 ? 65535 : y;
 	if (from_driver) {
+		a640_touch_activity(t);
 		count_fingers(type, finger);
 	}
 	lck_mtx_unlock(&touch_lock);
+#if __has_include("a640-native/native-engine.h") || defined(HAKIOS_OSM_MODEL)
+	if (type >= HAKIOS_TOUCH_DOWN && type <= HAKIOS_TOUCH_UP) {
+		extern void hakios_thermal_ui_touch(bool, bool);
+		hakios_thermal_ui_touch(type == HAKIOS_TOUCH_DOWN, from_driver);
+	}
+#endif
 	wakeup(&touch_queue);
 }
 
-/* when a finger last touched the screen, in absolute time */
-uint64_t hakios_touch_last;
+/* Software replay markers are separate from the hardware touch clock. */
+uint32_t hakios_bench_down;
+/* Atomic publisher slots shared with the diagnostic presenter. */
+uint64_t hakios_bench_cue, hakios_bench_fifo_after;
+
+static bool
+a640_bench_lines(void)
+{
+	uint32_t bench = 0;
+
+	return latency_lines() && PE_parse_boot_argn("a640_bench", &bench, sizeof(bench)) && bench == 1;
+}
 
 void
 hakios_touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y)
 {
-	hakios_touch_last = mach_absolute_time();
+	const uint64_t now = mach_absolute_time();
+
+	if ((type == HAKIOS_TOUCH_DOWN || type == HAKIOS_TOUCH_UP) && a640_bench_lines()) {
+		uint64_t ns;
+
+		absolutetime_to_nanoseconds(now, &ns);
+		hakios_tl("nabu-ui: physical=%u at=%llu\n", type, ns / 1000);
+	}
 	touch_post(type, finger, x, y, true);
 }
 
@@ -309,6 +423,13 @@ touch_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 		}
 		if (t.type < HAKIOS_TOUCH_DOWN || t.type > HAKIOS_BUTTON_UP) {
 			return EINVAL;
+		}
+		if (t.type == HAKIOS_TOUCH_DOWN && t.finger == 0 && a640_bench_lines()) {
+			uint64_t ns;
+			const uint32_t count = __atomic_add_fetch(&hakios_bench_down, 1u, __ATOMIC_RELEASE);
+
+			absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+			hakios_tl("nabu-ui: down=%u at=%llu\n", count, ns / 1000);
 		}
 		touch_post(t.type, t.finger, t.x, t.y, false);
 	}

@@ -19,15 +19,7 @@
 		fb-base = <0x9c000000>;
 	};
 
-	// The verified LUN0 GPT entry. Only the two var_store archive slots may be written.
-	storage {
-		type-guid = "7c3457ef-0000-11aa-aa11-00306543ecac";
-		unique-guid = "15d76ab0-f05f-44fd-b95e-3df461845137";
-		first-lba = <5637632>;
-		last-lba = <14026746>;
-		write-first = <2097152>;
-		write-end = <3145728>;
-	};
+	// No UFS write target. Generate a private board with ufs_var.py.
 
 	boot {
 		fastboot-product = "cepheus";
@@ -37,7 +29,30 @@
 	};
 
 	// ST FTM5 on SE17 GPIO55/56. touchscreen=-1 probes, touchscreen=1 enables physical input.
-	features = "touch-ftm5-cepheus", "buttons-pmic", "gpu-a640", "adsp";
+	features = "touch-ftm5-cepheus", "buttons-pmic", "gpu-a640", "adsp", "bluetooth-wcn-uart";
+
+	// PM8150 on SID 0, RTC_RW at 0x6000. The counter is read only.
+	rtc {
+		peripheral = <0x060>;
+		name = "PM8150 RTC";
+	};
+
+	// WCN3990 on SE13. No dedicated BT_EN in the Mi 9 DT.
+	// Adapted from iPadOS-nabu (MIT). Requires the separate Bluetooth build profile.
+	bluetooth {
+		wcn3990;
+		serial-engine = <0xc8c000>;
+		wrapper = <0xcc0000>;
+		clocks = <0x1e004 0x1e008 0x1e4d4>;
+		clock-source = <0x1e4d8>;
+		vote-register = <0x52014>;
+		votes = <32 32 2 1 7>;
+		uart-pins = <43 44 45 46>;
+		uart-function = <1>;
+		supplies = "ldoa7", "ldoc2", "ldoc11";
+		supply-mv = <1800 1304 3312>;
+		firmware = "fw";
+	};
 
 	// Qualcomm PIL region in the stock cepheus device tree.
 	adsp {
@@ -56,6 +71,9 @@
 		ringer-gpio-reg = <0x03961000>;
 		ringer-debounce-ms = <39>;
 	};
+
+	// Use the two TSENS banks in soc.dtsi for read-only telemetry.
+	thermal { observe-only; };
 
 	// Recovery uses software brightness. The A640 Metal profile opts into EA8076 DCS.
 	backlight {

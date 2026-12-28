@@ -1,0 +1,120 @@
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdarg.h>
+#include <strings.h>
+#include <assert.h>
+
+#define GPU_FENCE_AT 0x200
+#define GPU_TIMES_AT 0x400
+#define GPU_TIMES 64
+static uint64_t scratch[512];
+static struct { uint8_t *memory; } core_scratch = {(uint8_t *)scratch};
+static struct profile {
+    uint32_t chip_id, speed_count, default_speed;
+    struct { uint32_t khz; } speeds[3];
+} mi9 = {0x06040001, 3, 2, {{0},{257000},{345000}}}, *gpu_profile = &mi9;
+static uint32_t gpu_timed, gpu_timed_count, gpu_timed_by[7], core_khz = 345000;
+static bool a640_native_runtime_active = true, gpu_log = true, gpu_kept = true;
+static uint64_t gpu_ticks;
+static unsigned queue_lines, delay_us;
+static unsigned reports, elapsed, busy, peak, khz, hint;
+static void to_memory(void *ptr, size_t n) { assert(ptr == core_scratch.memory && n == 4096); }
+static void trace(const char *fmt, ...) __attribute__((format(printf,1,2)));
+static void trace(const char *fmt, ...) {
+    char text[256];
+    va_list ap;
+    va_start(ap,fmt);
+    vsnprintf(text,sizeof(text),fmt,ap);
+    va_end(ap);
+    if (sscanf(text,"tl: a640 q %*u doorbell_to_start_us %u", &delay_us)==1) ++queue_lines;
+    if (sscanf(text,"tl: a640 cp window_us=%u busy_pct=%u peak_us=%u current_khz=%u hint_khz=%u",
+               &elapsed,&busy,&peak,&khz,&hint) == 5) ++reports;
+}
+#define hakios_tl trace
+#define darwin_tl trace
+#define GPU_WORD(x) (4u * (x))
+#define CP_ALWAYS_ON_COUNTER 0x980
+#define GMU_SPTPRAC_PWR_CLK_STATUS 0x14340
+#define GPUCC_GX_GDSCR 0x100c
+#define GDSC_POWER_ON (1u<<31)
+static struct { uint32_t base; } gpu={0x02c00000}, gmu={0x02c6a000}, gpucc={0x02c90000};
+static unsigned reads, counter_reads, gx_status, gx_power;
+static uint32_t rd(uint32_t addr) {
+    ++reads;
+    if (addr==0x02c7e340) return gx_status;
+    if (addr==0x02c9100c) return gx_power;
+    assert(addr==0x02c02600);
+    ++counter_reads;
+    return UINT32_MAX-191;
+}
+/* DRIVER */
+
+static void sample(uint64_t a, uint64_t b) {
+    unsigned slot = (gpu_timed + 1) % GPU_TIMES;
+    uint64_t *times = (void *)((uint8_t *)core_scratch.memory + GPU_TIMES_AT);
+    times[2 * slot] = a;
+    times[2 * slot + 1] = b;
+    *(uint32_t *)((uint8_t *)core_scratch.memory + GPU_FENCE_AT) = gpu_timed + 1;
+    gpu_times();
+}
+int main(void) {
+    uint64_t start = UINT32_MAX - 1000, span = 1920000;
+    sample(start,start+19200);
+    assert(!reports);
+    for (unsigned i=1;i<=3;i++) {
+        start += span;
+        sample(start-19200,start);
+        assert(reports == i && elapsed == 100000 && peak == 1000 && khz == 345000);
+        assert(busy == (i==1 ? 2u : 1u) && hint == (i==3 ? 257000u : 345000u));
+    }
+    sample(start+span-86400,start+span);
+    assert(reports==4 && peak==4500 && hint==345000 && !a640_cp_load.down_windows);
+    start += span;
+    for (unsigned i=0;i<50;i++) sample(start+38400*i+19200,start+38400*(i+1));
+    assert(reports==5 && busy==50 && peak==1000 && !a640_cp_load.down_windows);
+    sample(0,0);
+    sample(0,96000001);
+    sample(200,100);
+    assert(reports==5 && !a640_cp_load.last);
+    gpu_log=false;
+    sample(0,span);
+    gpu_log=true;
+    a640_native_runtime_active=false;
+    sample(0,span);
+    assert(reports==5);
+    a640_native_runtime_active=true;
+    mi9.speed_count=2;
+    mi9.default_speed=1;
+    core_khz=257000;
+    sample(0,span);
+    assert(reports==6 && busy==100 && hint==257000 && peak==100000);
+    assert(gpu_timed_count==59 && gpu_ticks>0);
+    a640_queue_mark(1);
+    assert(!reads);
+    a640_queue=1;
+    a640_native_runtime_active=false;
+    a640_queue_mark(1);
+    assert(!reads);
+    a640_native_runtime_active=true;
+    gx_status=0xc0;
+    a640_queue_mark(1);
+    gx_status=0;
+    a640_queue_mark(1);
+    assert(!counter_reads);
+    gx_power=GDSC_POWER_ON;
+    a640_queue_mark(1);
+    assert(counter_reads==1);
+    a640_queue_report(65,0);
+    assert(!queue_lines);
+    a640_queue_report(1,0);
+    assert(queue_lines==1 && delay_us==10);
+    a640_queue_report(1,0);
+    a640_queue_mark(2);
+    a640_queue_report(2,96000000-192);
+    assert(queue_lines==1);
+    a640_queue_mark(gpu_timed+1);
+    sample(192,400);
+    assert(queue_lines==2 && delay_us==20);
+    return 0;
+}

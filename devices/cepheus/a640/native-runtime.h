@@ -20,7 +20,15 @@ adreno640_native_adopt(void)
         .speed_count = 2, .default_speed = 1, .speeds = {{0, 0}, {257000, 64}},
     };
     gpu_profile = &profile;
-    core_khz = 257000;
+    if (v640_native_gx345) {
+        static struct adreno_board_profile bounded;
+        bounded = profile;
+        bounded.speeds[2] = (struct adreno_speed){ 345000, 128 };
+        bounded.speed_count = 3;
+        bounded.default_speed = 2;
+        gpu_profile = &bounded;
+    }
+    core_khz = gpu_profile->speeds[gpu_profile->default_speed].khz;
     gpu.base = v640_register(0x02c00000);
     gpu.phys = 0x02c00000;
     gmu.base = v640_register(0x02c6a000);
@@ -77,6 +85,10 @@ adreno640_native_runtime_stop(void)
 {
     extern void hakios_sound_quiesce(void);
 
+#if CONFIG_QCOM_THERMAL
+    extern void hakios_thermal_osm_restore(void);
+    hakios_thermal_osm_restore();
+#endif
     gpu_kept = false;
     hakios_barrier();
     hakios_sound_quiesce();

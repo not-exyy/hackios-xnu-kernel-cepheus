@@ -1,0 +1,12 @@
+{
+  "kit": "build/cepheus-a640-vayu-port/offline-openduet-metal-20261220/openduet-metal-ro-kit",
+  "manifest_sha256": "7ddb53e2c25ca8439f9a6d585ea1542cd020e0d1a2071fdc1ac739d956859e91",
+  "touchscreen": 1,
+  "interactive": true,
+  "hardware_validation": "Mi 9 OpenDuet 0.8.0 with the darwin kernel: Metal, CP fence, readback and renewable GPU power verified.",
+  "limitation": "Read-only UFS. Session changes are not saved.",
+  "persistent_data": false,
+  "verified_hardware_run": "build/cepheus-a640-vayu-port/offline-openduet-metal-20261220/darwin-metal-interactive-phone/result.json",
+  "verified_first_cp": "build/cepheus-a640-vayu-port/offline-openduet-metal-20261220/darwin-metal-first-cp-phone/result.json",
+  "verified_power_handoff": "build/cepheus-a640-vayu-port/offline-openduet-metal-20261220/lease-control-phone/handoff.json"
+}

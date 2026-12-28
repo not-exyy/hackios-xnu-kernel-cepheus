@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: APSL-2.0
- * Shared HakiOS HFI layout and vote encoding.
+ * Shared HakiOS HFI layout and vote encoding. See cepheus/a640/HFI-PLAN.md
  * for the pinned donor, firmware ABI and board OPP sources.
  */
 #ifndef HAKIOS_ADRENO640_HFI_PLAN_H

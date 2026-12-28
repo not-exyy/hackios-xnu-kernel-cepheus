@@ -1,0 +1,13 @@
+--- a/arch/arm64/boot/dts/cepheus/board.dts
++++ b/arch/arm64/boot/dts/cepheus/board.dts
+@@ -51,6 +51,10 @@
+ 		sensor@0 {
+ 			name = "front";
+ 			chip = "S5K3T1";
++			// Stock cam-sensor@2 has roll 270 degrees. The portrait preview was inverted.
++			// cam=5 sets darwin_camera_frame.upside_down so the ISP turns the picture
++			// 180 degrees once. RAW10 stays in sensor order, with its original Bayer phase.
++			upside-down;
+ 			cci = <1 1>;
+ 			pins = <33 34>;
+ 			reset = <54>;

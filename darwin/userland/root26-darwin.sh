@@ -114,6 +114,9 @@ cp "$OBJ/xtra_fetch" "$T/bin/xtra_fetch"
 cp "$OBJ/pm_test" "$T/bin/pm_test"
 "$LDID" -S "$T/bin/pm_test"
 cp "$OBJ/record_test" "$T/bin/record_test"
+# Face ID's engine (components/faceid/faceunlockd.m): a root daemon, job com.ioshyper.faceunlockd below; signed with
+# its entitlements by inj26.sh (platform-application, no sandbox)
+cp "$OBJ/faceunlockd" "$T/bin/faceunlockd"
 # the SSH server and its shell, when darwin/userland/ssh.sh has built them (rc.jobs.ssh starts the server); the keys of
 # this machine's ../ssh/ with them, unless SHARE=1 (an image for somebody else: no host key of ours in it). dropbear
 # refuses keys whose file or directory anyone but their owner may write: 600 and 700
@@ -182,7 +185,7 @@ sed_inplace -e 's|^l\t/usr/share/zoneinfo\t/private/var/db/timezone/zoneinfo$|l\
 # ... and our files there (US/var): those under mobile/ are the user mobile's. The setup assistant is marked
 # done the way iOS 26's SetupAssistant and SpringBoard read it (with iOS 16.5's file unlocking started
 # Setup.app, whose screen the software renderer cannot draw)
-cp -r "$US/var" "$T/var"
+cp -R "$US/var" "$T/var"
 python3 - "$T/var/mobile/Library/Preferences/com.apple.purplebuddy.plist" <<'PY'
 import datetime, plistlib, sys
 p = sys.argv[1]
@@ -225,7 +228,7 @@ CONF
 # DSP's, the network to join), uncompressed in the image: the drivers read it where it lies in memory
 PLAIN=()
 if [ -n "$BOARD" ] && [ -d "$IOS_REPO/firmware/$BOARD/fw" ]; then
-	cp -r "$IOS_REPO/firmware/$BOARD/fw" "$T/fw"
+	cp -R "$IOS_REPO/firmware/$BOARD/fw" "$T/fw"
 	# the network the radio is to join (its name, then its passphrase) is a secret, as userland/userland/build.sh
 	# treats it: left out with SHARE=1, and otherwise readable by its owner alone
 	rm -f "$T/fw/network"
@@ -266,6 +269,11 @@ J=$IOS/jobs26
 rm -rf "$J"
 mkdir -p "$J"
 cp "$US/launchd/demo.plist" "$J/"
+# Face ID's engine (components/faceid/faceunlockd.m, /hakios/bin/faceunlockd): root, opens /dev/hakios-camera, keeps
+# the face prints in /var/mobile/Library/Preferences/com.ioshyper.faceunlock.plist (0600 root); serves SpringBoard
+# and Settings only (checked per request)
+cp "$RN/../components/faceid/com.ioshyper.faceunlockd.plist" "$J/"
+echo "  job com.ioshyper.faceunlockd"
 # iOS 26's launchd, on a normal boot, refuses to start a job whose program is not a platform binary
 # ("unexpected exec of non-platform binary: /hakios/sbin/init"); the kernel's AMFI stand-in takes a
 # signature marked ad hoc (CodeDirectory flag CS_ADHOC) for one. Our programs are either unsigned or
@@ -426,6 +434,13 @@ echo "/hakios/lib/libhakios-backlight.dylib SpringBoard" >> $T/etc/inject.conf
 # hw.backlight; backboardd for CoreBrightness's own side (src: components/brightness/inject_brightness.c). It does
 # nothing where the kernel has no backlight (boot-arg backlight=0).
 echo "/hakios/lib/libhakios-brightness.dylib SpringBoard backboardd Preferences" >> $T/etc/inject.conf
+# the device passcode in software (src: components/passcode/passcode.m): SpringBoard's keybag and the passcode panes
+# of Settings; it exports EnablePasscodeUnlockByFace, which the Face ID library below hands a MATCH to
+echo "/hakios/lib/libhakios-passcode.dylib SpringBoard Preferences" >> $T/etc/inject.conf
+# Face ID (src: components/faceid/faceid.m): the lock screen's face unlock (faceunlockd's SCAN, then the passcode's
+# EnablePasscodeUnlockByFace) and Settings' Face ID & Passcode pane and enrolment screens (BiometricKit answered
+# from faceunlockd)
+echo "/hakios/lib/libhakios-faceid.dylib SpringBoard Preferences" >> $T/etc/inject.conf
 # cameracaptured, iOS 27's camera daemon: the flashlight's server given the kernel's flashlight (src:
 # components/camera/src/inject_capture.c). It does nothing where the kernel has none (boot-arg torch=3).
 echo "/hakios/lib/libhakios-capture.dylib cameracaptured" >> $T/etc/inject.conf

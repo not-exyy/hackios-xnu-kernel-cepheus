@@ -26,10 +26,10 @@ class Entry(NamedTuple):
     data: bytes | None
 
 
-def read_root(image):
+def read_root(image, volume_name="hakios"):
     container = apfs.Container(str(image))
     try:
-        volume = apfs.pick_volume(container, "hakios")
+        volume = apfs.pick_volume(container, volume_name)
         root = volume.inode(apfs.ROOT_DIR_INO_NUM)
         entries = {"/": Entry(root.mode, root.owner, root.group, None)}
         for path, name, fid, _ in apfs.walk(volume, apfs.ROOT_DIR_INO_NUM):
@@ -44,7 +44,7 @@ def read_root(image):
         container.close()
 
 
-def write_root(entries, directory, image):
+def write_root(entries, directory, image, volume_name="hakios"):
     tree = directory / "tree"
     manifest = directory / "ownership"
     with manifest.open("w") as ownership:
@@ -61,7 +61,7 @@ def write_root(entries, directory, image):
                 dest.write_bytes(entry.data)
             dest.chmod(stat.S_IMODE(entry.mode))
     subprocess.run([sys.executable, APFS_TOOLS / "mkapfs.py", "-z", "-o", image,
-                    f"hakios={tree},manifest={manifest}"], check=True)
+                    f"{volume_name}={tree},manifest={manifest}"], check=True)
 
 
 def main():

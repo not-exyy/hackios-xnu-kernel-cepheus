@@ -228,13 +228,13 @@ slider_changed(id self, SEL selector, id sender)
 	SEL editing = sel_registerName("isEditingValue");
 	char types[24];
 	Class cls = object_getClass(sender);
-	Method read = cls ? class_getInstanceMethod(cls, value) : NULL;
-	Method activity = cls ? class_getInstanceMethod(cls, editing) : NULL;
+	Method read = class_getInstanceMethod(cls, value);
+	Method activity = class_getInstanceMethod(cls, editing);
 
 	if (activity != NULL && types_of(activity, types, sizeof(types)) && !strcmp(types, "B@:") &&
-	    ((bool (*)(id, SEL))method_getImplementation(activity))(sender, editing) &&
+	    ((bool (*)(id, SEL))objc_msgSend)(sender, editing) &&
 	    read != NULL && types_of(read, types, sizeof(types)) && !strcmp(types, "f@:")) {
-		write_brightness(((float (*)(id, SEL))method_getImplementation(read))(sender, value));
+		write_brightness(((float (*)(id, SEL))objc_msgSend)(sender, value));
 	}
 	display_slider(self, selector, sender);
 }

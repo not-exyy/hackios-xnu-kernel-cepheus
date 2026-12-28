@@ -30,6 +30,7 @@ as on 16.5 (enough for the restore-mode boot of the first probes, not for a norm
 PACSTRIP=FILE: the pacstrip the arm64e files go through, by default arch/arm64/tools/pacstrip (darwin/userland/env.sh builds it).
 """
 import importlib.util
+import json
 import os
 import plistlib
 import re
@@ -284,6 +285,56 @@ def selection(minimal):
     return chosen
 
 
+# FACEID_V165: the CPU weights of Vision's face networks (components/faceid, external/faceid/build.sh). The iOS 27 IPSW
+# carries these networks for the Neural Engine only (*.H12.espresso.hwx); Face ID's engine (faceunlockd) runs them on
+# the CPU, so the nets in the image need the CPU weights of iOS 16.5 (the same networks): for every Vision
+# *.espresso.net of the face detectors, landmarks, the faceprint (facerec_*) and faceSemantics whose "storage" file is
+# missing, the file is taken from FACEID_V165 (the directory external/faceid/build.sh fills: $EXT/faceid/Vision.framework)
+# by the storage name's stem, as NAME.espresso.weights_nonane or NAME.espresso.weights. FACEID_V165=none leaves them out.
+FACEID_V165 = os.environ.get('FACEID_V165', os.path.join(REPO, 'external/faceid/Vision.framework'))
+FACEID_VISION = 'System/Library/Frameworks/Vision.framework/'
+FACEID_NETS = re.compile(r'(anod|face|landmark)', re.I)
+
+
+def faceid_models():
+    """The CPU weights of Vision's face networks, from FACEID_V165; returns how many files were added."""
+    if FACEID_V165 == 'none':
+        return 0
+    vision = os.path.join(WORK, FACEID_VISION)
+    if not os.path.isdir(vision):
+        return 0
+    added = 0
+    for name in sorted(os.listdir(vision)):
+        if not name.endswith('.espresso.net') or not FACEID_NETS.search(name):
+            continue
+        try:
+            with open(os.path.join(vision, name), 'rb') as f:
+                storage = json.load(f).get('storage')
+        except (OSError, ValueError):
+            continue
+        if not storage:
+            continue
+        dst = os.path.join(vision, storage)
+        if os.path.exists(dst):
+            continue
+        stem = storage.split('.espresso.')[0]
+        for suffix in ('.espresso.weights_nonane', '.espresso.weights'):
+            src = os.path.join(FACEID_V165, stem + suffix)
+            if os.path.isfile(src):
+                shutil.copy2(src, dst)
+                os.chmod(dst, 0o644)
+                added += 1
+                break
+        else:
+            raise SystemExit(f'mkimage26: Vision\'s {name} needs {storage}: not in FACEID_V165 ({FACEID_V165}); '
+                             'run external/faceid/build.sh, or FACEID_V165=none for an image without Face ID')
+    if added != 4:
+        raise SystemExit(f'mkimage26: {added} Vision face weights added from FACEID_V165 ({FACEID_V165}), expected 4: '
+                         'run external/faceid/build.sh (or FACEID_V165=none)')
+    print(f'mkimage26: Face ID: {added} Vision face network weights from FACEID_V165 ({FACEID_V165})')
+    return added
+
+
 def english_lprojs():
     """
     The English LANGUAGE.lproj directories of the bundles that went in, made where they are missing. Since iOS
@@ -526,6 +577,8 @@ def main():
     with ThreadPoolExecutor(os.cpu_count()) as pool:
         stripped = sum(pool.map(place, chosen))
     lprojs = english_lprojs()
+    if not minimal:
+        faceid_models()
     # an identity of this image, new at every build: var_store keeps LaunchServices' database across boots only while the
     # image on the flash is the one it was made under, as Darwin makes it again after an update and not otherwise
     # (init/var_store.c, launchservices_settle; init/init.c for a data volume on the flash)

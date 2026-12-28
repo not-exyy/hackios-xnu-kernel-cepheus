@@ -20,7 +20,7 @@
 #include <sys/errno.h>
 
 /* (declared for C in include/board/bt.h, which the IOKit side's include paths do not reach) */
-extern "C" int board_bt_publish(void);
+extern "C" int board_bt_publish(const uint8_t *selected, uint32_t baud);
 extern "C" void board_bt_unpublish(void);
 
 class BoardBluetooth : public IOService
@@ -49,7 +49,7 @@ loader_address(uint8_t address[6])
 }
 
 int
-board_bt_publish(void)
+board_bt_publish(const uint8_t *selected, uint32_t baud)
 {
 	BoardBluetooth * made;
 	IOService * platform;
@@ -59,7 +59,11 @@ board_bt_publish(void)
 	if (published != NULL) {
 		return 0;
 	}
-	if (!loader_address(address)) {
+	if (selected && !(selected[0] & 1) &&
+	    (selected[0] | selected[1] | selected[2] | selected[3] | selected[4] | selected[5])) {
+		memcpy(address, selected, sizeof(address));
+		speed = baud;
+	} else if (!loader_address(address)) {
 		IOLog("bt: no address in /chosen mac-address-bluetooth0: no service \"bluetooth\" (bluetoothd would leave)\n");
 		return ENXIO;
 	}

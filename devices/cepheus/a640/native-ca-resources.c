@@ -3,8 +3,10 @@
  * Uses the ordinary read-only bindfs interface with its required entitlement.
  */
 #include <CommonCrypto/CommonDigest.h>
+#include <errno.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
@@ -27,6 +29,10 @@ static const struct resource_file files[] = {
 #endif
 #ifdef A640_RINGTONE_RESOURCES
 #include "native-ca-ringtones-table.h"
+#include "native-ca-alert-tones-table.h"
+#endif
+#ifdef A640_WIDGET_RESOURCES
+#include "native-ca-widget-table.h"
 #endif
 
 /* Preserve the entire 24B156 HAL directory when adding the virtual Speaker
@@ -76,37 +82,46 @@ static int mount_bundle(const char *source, const char *target, const struct res
     perror("CEPHEUS_RESOURCES readonly resource mount failed");
     return 0;
 }
-#ifdef A640_RINGTONE_RESOURCES
-static void mount_ringtones(void)
+#if defined(A640_RINGTONE_RESOURCES) || defined(A640_WIDGET_RESOURCES)
+/* Only create a missing leaf. Keep the parent and all its other entries on System. */
+static void mount_resource_leaf(const char *source, const char *parent, const char *leaf,
+                                const char *label, const struct resource_file *files,
+                                unsigned count, unsigned rejected_flags)
 {
-    const char *source = "/hakios/overlays/Library";
-    const char *target = "/Library";
-    const char *virtual_audio = "/Library/Audio/Plug-Ins/HAL/VirtualAudio.plugin/VirtualAudio";
-    const unsigned count = sizeof(ringtone_files) / sizeof(ringtone_files[0]);
+    char target[512], directory[512];
     struct stat saved, current;
     struct statfs fs;
-    if (access("/Library/Ringtones", F_OK) == 0) {
-        puts("CEPHEUS_RESOURCES Ringtones already provided by System");
+    snprintf(target, sizeof(target), "%s/%s", parent, leaf);
+    snprintf(directory, sizeof(directory), "%s/%s", source, leaf);
+    if (lstat(target, &current) == 0) {
+        if (S_ISDIR(current.st_mode) && check(parent, files, count))
+            printf("CEPHEUS_RESOURCES %s already provided by System\n", label);
+        else
+            fprintf(stderr, "CEPHEUS_RESOURCES %s target already exists\n", label);
         return;
     }
-    if (stat(virtual_audio, &saved) != 0 || !check(source, ringtone_files, count)) {
-        fputs("CEPHEUS_RESOURCES Ringtones source or VirtualAudio validation failed\n", stderr);
+    if (errno != ENOENT || stat(parent, &saved) != 0 || !check(source, files, count)) {
+        fprintf(stderr, "CEPHEUS_RESOURCES %s source or mountpoint validation failed\n", label);
         return;
     }
-    if (mount("bindfs", target, MNT_RDONLY | MNT_UNION, (void *)source) != 0) {
-        perror("CEPHEUS_RESOURCES Ringtones mount");
+    if (sysctlbyname("kern.apfs_synthetic", NULL, NULL, (void *)target, strlen(target)) != 0) {
+        fprintf(stderr, "CEPHEUS_RESOURCES %s synthetic mountpoint: %s\n", label, strerror(errno));
         return;
     }
-    if (statfs(target, &fs) == 0 && !strcmp(fs.f_fstypename, "bindfs") &&
-        (fs.f_flags & (MNT_RDONLY | MNT_UNION)) == (MNT_RDONLY | MNT_UNION) &&
-        stat(virtual_audio, &current) == 0 && current.st_dev == saved.st_dev &&
-        current.st_ino == saved.st_ino && check(target, ringtone_files, count)) {
-        printf("CEPHEUS_RESOURCES Ringtones verified=1 readonly=1 union=1 files=%u\n", count);
+    if (mount("bindfs", target, MNT_RDONLY, directory) != 0) {
+        fprintf(stderr, "CEPHEUS_RESOURCES %s mount: %s\n", label, strerror(errno));
         return;
     }
-    fputs("CEPHEUS_RESOURCES Ringtones overlay validation failed\n", stderr);
+    if (statfs(target, &fs) == 0 && !strcmp(fs.f_fstypename, "bindfs") && (fs.f_flags & MNT_RDONLY) &&
+        !(fs.f_flags & rejected_flags) &&
+        stat(parent, &current) == 0 && current.st_dev == saved.st_dev &&
+        current.st_ino == saved.st_ino && check(parent, files, count)) {
+        printf("CEPHEUS_RESOURCES %s verified=1 readonly=1 leaf=1 files=%u\n", label, count);
+        return;
+    }
+    fprintf(stderr, "CEPHEUS_RESOURCES %s overlay validation failed\n", label);
     if (unmount(target, 0) != 0) {
-        perror("CEPHEUS_RESOURCES Ringtones rollback");
+        fprintf(stderr, "CEPHEUS_RESOURCES %s rollback: %s\n", label, strerror(errno));
         for (;;) pause();
     }
 }
@@ -136,7 +151,23 @@ int main(int argc, char **argv)
         if (!good) fprintf(stderr, "CEPHEUS_RESOURCES AudioHAL verification failed, stopping before launchd\n");
     }
 #ifdef A640_RINGTONE_RESOURCES
-    if (good && ringtones) mount_ringtones();
+    if (good && ringtones) {
+        const char *source = "/private/preboot/cepheus-audio";
+        mount_resource_leaf(source, "/Library", "Ringtones", "Ringtones",
+                            ringtone_files, sizeof(ringtone_files) / sizeof(ringtone_files[0]), 0);
+        if (sizeof(alert_tone_files)) {
+            mount_resource_leaf(source, "/System/Library/PrivateFrameworks/ToneLibrary.framework/AlertTones",
+                                "EncoreInfinitum", "AlertTones",
+                                alert_tone_files, sizeof(alert_tone_files) / sizeof(alert_tone_files[0]), 0);
+        }
+    }
+#endif
+#ifdef A640_WIDGET_RESOURCES
+    if (good) {
+        mount_resource_leaf("/hakios/overlays", "/Applications", "WidgetRenderer_Default.app",
+                            "WidgetRenderer_Default", widget_files,
+                            sizeof(widget_files) / sizeof(widget_files[0]), MNT_NOEXEC);
+    }
 #endif
     if (good) return 0;
     /* Keep launchd from consuming an incomplete overlay, until diagnostic reset. */

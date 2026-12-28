@@ -129,7 +129,30 @@ def prepare(dest, firmware):
     gx = replace_once(gx, '#include "vayu-gpu-cp-rx2.h"', cp)
     gx = replace_once(gx, 'release:\n',
                       '\tif (v640_native_mode >= 6 && r->gpu_cp.phase == 6 && v640_blit_verified) return;\nrelease:\n')
+    # Only the native XNU diagnostic can select another stock performance row.
+    # RX2 uses the original source with its original checks and clocks.
+    gx = replace_once(gx, 'static const uint32_t vote[] = { 0x0050041e, 1, 1, 0xff };',
+                      'const uint32_t vote[] = { 0x0050041e, 1, v640_native_gx345 ? 2u : 1u, 0xff };')
+    gx = replace_once(gx, 'fb_reply("INFO", "requesting the 257 MHz GX performance level");',
+                      'if (v640_native_gx345) {\n'
+                      '\t\tif (hakios_loader_stop_requested()) return;\n'
+                      '\t\tfb_reply("INFO", "requesting the 345 MHz GX performance level");\n'
+                      '\t} else {\n\t\tfb_reply("INFO", "requesting the 257 MHz GX performance level");\n\t}')
+    gx = replace_once(gx, 'r->gpu_gx.phase = 3;',
+                      'if (v640_native_gx345 && (r->gpu_gx.ack[2] != 0x0041031e ||\n'
+                      '\t    r->gpu_gx.echo[2] != vote[0] || r->gpu_gx.verdict[2] || hakios_loader_stop_requested())) return;\n'
+                      '\tr->gpu_gx.phase = 3;')
+    gx = replace_once(gx, 'if (r->gpu_gx.hz < 247000000 || r->gpu_gx.hz > 267000000 ||',
+                      'const uint32_t expected_hz = v640_native_gx345 ? 345000000 : 257000000;\n'
+                      '\tif (r->gpu_gx.hz < expected_hz - 10000000 || r->gpu_gx.hz > expected_hz + 10000000 ||')
     cold = source('gmu-cold')
+    cold = replace_once(cold, 'table->queue[0].write = end_write;',
+                        'if (v640_native_gx345 && words[0] == 0x0050041e && hakios_loader_stop_requested())\n'
+                        '\t\treturn false;\n\ttable->queue[0].write = end_write;')
+    cold = replace_once(cold, '!adreno640_build_perf(rails, perf)',
+                        '!adreno640_build_perf(rails, perf) || !v640_native_opp(perf)')
+    cold = replace_once(cold, 'if (!perf_accepted)',
+                        'if (!perf_accepted || (v640_native_gx345 && reply.ack != 0x00010304))')
     cold = replace_once(cold, '#define HAKIOS_CMD_DB_FREESTANDING', '')
     cold = replace_once(cold, '(const void *)(uintptr_t)pa', '(const void *)(v640_cmd_db_va + pa - 0x85f20000u)')
     cold = replace_once(cold, '#include "vayu-gpu-gx-rx2.h"', gx)
@@ -153,7 +176,7 @@ def prepare(dest, firmware):
         if forbidden in domain:
             raise ValueError(f'RX2 environment dependency survived: {forbidden}')
     domain = domain.replace('secondary CPU', 'native XNU').replace('on the second CPU', 'through native MMIO')
-    banner = '/* Generated from devices/cepheus/a640 for use inside the XNU board driver. */\n'
+    banner = '/* Generated from cepheus/a640 for use inside the XNU board driver. */\n'
     for name, data in [('native-inventory.h', inventory), ('native-sequence.h', domain),
                        ('native-stock.h', stock(firmware)), ('native-memory.h', source('gmu-memory'))]:
         (dest / name).write_text(banner + data)

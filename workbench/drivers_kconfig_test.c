@@ -45,6 +45,20 @@ static int failures;
 #define CHECK(cond, ...) do { if (!(cond)) { failures++; fprintf(stderr, "FAIL %s:%d: %s: ", __FILE__, __LINE__, #cond); \
 	fprintf(stderr, __VA_ARGS__); fprintf(stderr, "\n"); } } while (0)
 
+/* With all of the hardware drivers modelled, the unrequested SMEM probe must stay idle. */
+vm_offset_t
+ml_io_map_unmappable(vm_offset_t phys, vm_size_t size, unsigned int flags)
+{
+	CHECK(0, "unexpected SMEM mapping");
+	return 0;
+}
+
+void
+ml_io_unmap(vm_offset_t base, vm_size_t size)
+{
+	CHECK(0, "unexpected SMEM unmap");
+}
+
 /* what is off is not started; the rest is, as without a configuration */
 static void
 off_is_not_started(void)

@@ -1,0 +1,891 @@
+--- a/init/var_store.c
++++ b/init/var_store.c
+@@ -256,6 +256,88 @@
+ 	uint64_t size;                  /* a file's contents, a link's target, a hard link's first name */
+ };
+ 
++/* This file is compiled privately as camera-store. The original var_store
++ * remains the only boot-time reader. No archive commands other than a
++ * single explicit save or a kernel-requested stop are exposed here. */
++#define DCIM            "mobile/Media/DCIM"
++#define PHOTOS          "mobile/Media/PhotoData"
++#define DB              PHOTOS "/Photos.sqlite"
++#define SAVE_SYSCTL     "kern.darwin.var_save"
++
++static int target = -1;
++static uint8_t *snapshot;
++static uint64_t snapshot_size;
++static int staging;             /* 1: take a copy, 2: require another identical walk */
++static int checking_source;
++static int catalogue_only, ancillary_failure;
++static unsigned originals, prior_originals;
++static int db_seen, wal_seen;
++struct file_position { uint32_t entry, payload; };
++static struct file_position files[65536];
++static unsigned nfiles;
++
++static int
++below(const char *relative, const char *dir)
++{
++	size_t n = strlen(dir);
++	return strncmp(relative, dir, n) == 0 && relative[n] == '/';
++}
++
++static int
++camera_asset(const char *relative)
++{
++	if (!below(relative, DCIM)) {
++		return 0;
++	}
++	const char *name = relative;
++	for (const char *p = relative; *p; p++) {
++		if (*p == '/') {
++			name = p + 1;
++		}
++	}
++	if (strncmp(name, "IMG_", 4)) {
++		return 0;
++	}
++	const char *ext = strchr(name, '.');
++	if (!ext || strlen(ext) > 5) {
++		return 0;
++	}
++	char upper[6] = {0};
++	for (int i = 0; ext[i]; i++) {
++		upper[i] = ext[i] >= 'a' && ext[i] <= 'z' ? (char)(ext[i] - 'a' + 'A') : ext[i];
++	}
++	return !strcmp(upper, ".JPG") || !strcmp(upper, ".JPEG") || !strcmp(upper, ".HEIC") ||
++	    !strcmp(upper, ".HEIF") || !strcmp(upper, ".MOV");
++}
++
++/* Each original from the last successful boot must survive at its old
++ * path, with its permissions and contents intact. The catalogue itself,
++ * thumbnails and journals change as Photos imports the new originals. */
++static const uint8_t *
++preserved(const char *relative, const struct entry *e)
++{
++	for (unsigned i = 0; i < nfiles; i++) {
++		const struct entry *next = (const struct entry *)(snapshot + files[i].entry);
++		if (next->pathlen == e->pathlen && !memcmp(next + 1, relative, e->pathlen)) {
++			if (next->size != e->size || next->mode != e->mode || next->uid != e->uid ||
++			    next->gid != e->gid || next->flags != e->flags) {
++				return NULL;
++			}
++			return snapshot + files[i].payload;
++		}
++	}
++	return NULL;
++}
++
++static int
++same_file(const struct stat *a, const struct stat *b)
++{
++	return a->st_dev == b->st_dev && a->st_ino == b->st_ino &&
++	    a->st_size == b->st_size && a->st_mode == b->st_mode && a->st_nlink == b->st_nlink &&
++	    a->st_mtimespec.tv_sec == b->st_mtimespec.tv_sec && a->st_mtimespec.tv_nsec == b->st_mtimespec.tv_nsec &&
++	    a->st_ctimespec.tv_sec == b->st_ctimespec.tv_sec && a->st_ctimespec.tv_nsec == b->st_ctimespec.tv_nsec;
++}
++
+ /* ---- the kernel's side of it: the boot-arg, the handshake, the claim ---- */
+ 
+ #define VAR_SAVE_NONE   0
+@@ -431,7 +513,7 @@
+ static int
+ claim(void)
+ {
+-	if (sysctl_set_int("kern.hakios.var_busy", 1) != 0) {
++	if (sysctl_set_int("kern.darwin.var_busy", 1) != 0) {
+ 		printf("var_store: the store is claimed by another saver (%s)\n", strerror(errno));
+ 		return 0;
+ 	}
+@@ -441,7 +523,7 @@
+ static void
+ release(void)
+ {
+-	(void)sysctl_set_int("kern.hakios.var_busy", 0);
++	(void)sysctl_set_int("kern.darwin.var_busy", 0);
+ }
+ 
+ /* ---- checksum (the same one the loader reads a write back with) ---- */
+@@ -508,6 +590,10 @@
+ {
+ 	const uint8_t *p = data;
+ 
++	if (target < 0 || target >= SLOTS || where < slot_at(target) || where % BLOCK ||
++	    !n || n % BLOCK || n > BUFFER || where > slot_at(target) + SLOT_BYTES - (off_t)n) {
++		return 0;
++	}
+ 	while (n > 0) {
+ 		ssize_t wrote = pwrite(fd, p, (size_t)n, where);
+ 
+@@ -571,7 +657,10 @@
+ 	 * copies of it, so a save that changes nothing then costs reads and no writes at all. Reads
+ 	 * of this storage are several times cheaper than writes, and flash wears by writing.
+ 	 */
+-	if (already != NULL && device_read(at, already, n) && memcmp(already, buffer, (size_t)n) == 0) {
++	if (already == NULL || !device_read(at, already, n)) {
++		return 0;
++	}
++	if (memcmp(already, buffer, (size_t)n) == 0) {
+ 		skipped_blocks += n / BLOCK;
+ 	} else if (!device_write(at, buffer, n)) {
+ 		return 0;
+@@ -588,6 +677,19 @@
+ {
+ 	const uint8_t *p = data;
+ 
++	if (staging) {
++		const uint64_t limit = staging == 1 ? SLOT_BYTES - BLOCK : snapshot_size;
++		if (stream_bytes > limit || n > limit - stream_bytes) {
++			return 0;
++		}
++		if (staging == 1) {
++			memcpy(snapshot + stream_bytes, data, (size_t)n);
++		} else if (memcmp(snapshot + stream_bytes, data, (size_t)n) != 0) {
++			return 0;
++		}
++		stream_bytes += n;
++		return 1;
++	}
+ 	stream_crc = crc_add(stream_crc, data, n);
+ 	stream_bytes += n;
+ 	while (n > 0) {
+@@ -757,7 +859,32 @@
+  */
+ static uint64_t last_saved_at, changed_entries, changed_bytes;
+ 
+-static char path[MAX_PATH];               /* the whole path, under ROOT */
++static char path[MAX_PATH];
++/* Report errors at the failing leaf, before the traversal restores the
++ * parent path. ENOENT on a missing rollback journal is expected. */
++static int
++walk_error(const char *step, int code)
++{
++	const char *rel = path + sizeof(ROOT);
++	struct stat st = {0};
++	int found = lstat(path, &st) == 0;
++	printf("camera-store: %s path=%s errno=%d found=%d mode=%x links=%u size=%lld walk=%d offset=%llu\n",
++	    step, path, code, found, (unsigned)st.st_mode, (unsigned)st.st_nlink, (long long)st.st_size,
++	    staging, (unsigned long long)stream_bytes);
++	if (below(rel, PHOTOS) && strcmp(rel, DB) && strcmp(rel, DB "-wal") &&
++	    strcmp(rel, DB "-journal") && strcmp(rel, DB "-shm")) {
++		ancillary_failure = 1;
++	}
++	errno = code;
++	return 0;
++}
++static uint64_t
++attr_error(const char *step)
++{
++	walk_error(step, errno);
++	return UINT64_MAX;
++}
++               /* the whole path, under ROOT */
+ static struct { uint64_t ino; char path[LINK_PATH]; } *links;
+ static uint64_t skipped_kinds, skipped_big;
+ 
+@@ -882,6 +1009,9 @@
+ 	uint64_t used = 0;
+ 
+ 	*count = 0;
++	if (n < 0 || (size_t)n > sizeof(names)) {
++		return attr_error("listxattr");
++	}
+ 	for (ssize_t i = 0; n > 0 && i < n && i < (ssize_t)sizeof(names); i += (ssize_t)strlen(names + i) + 1) {
+ 		uint32_t namelen = (uint32_t)strlen(names + i), vlen;
+ 		ssize_t size;
+@@ -895,20 +1025,21 @@
+ 		 * (an attribute of that name set by whoever can write the file is not taken: the restore, as root, would install it
+ 		 * as the file's access control list. The real list is packed below, from lstat_extended)
+ 		 */
+-		if (strcmp(names + i, ACL_NAME) == 0) {
+-			continue;
++		if (strcmp(names + i, ACL_NAME) == 0 || strcmp(names + i, DPCLASS_NAME) == 0 ||
++		    strcmp(names + i, IDS_NAME) == 0 || strcmp(names + i, LOAD_COMPLETE) == 0) {
++			return attr_error("reserved archive attribute");
+ 		}
+ 		/*
+ 		 * (no more than load reads, one kept for the list below: a file of anyone's with thousands of tiny attributes
+ 		 * would otherwise make the whole archive one that load refuses -- every file of the volume lost to one)
+ 		 */
+-		if (*count >= XATTRS - 1) {
++		if (*count >= XATTRS - 3) {
+ 			skipped_big++;
+ 			continue;
+ 		}
+ 		size = getxattr(path, names + i, value, sizeof(value), 0, XATTR_NOFOLLOW);
+ 		if (size < 0) {
+-			continue;
++			return attr_error("getxattr");
+ 		}
+ 		vlen = (uint32_t)size;
+ 		if (used + 8 + namelen + vlen > XPACK) {
+@@ -934,8 +1065,11 @@
+ 		size_t size = sizeof(value);
+ 		const uint32_t namelen = (uint32_t)strlen(ACL_NAME);
+ 
+-		if (lstat_extended(path, &st, value, &size) == 0 && size > 0 && size <= sizeof(value) &&
+-		    used + 8 + namelen + size <= XPACK) {
++		if (lstat_extended(path, &st, value, &size) != 0 || size > sizeof(value) ||
++		    used + 8 + namelen + size > XPACK) {
++			return attr_error("ACL read or capacity");
++		}
++		if (size > 0) {
+ 			const uint32_t vlen = (uint32_t)size;
+ 
+ 			memcpy(xpack + used, &namelen, sizeof(namelen));
+@@ -951,14 +1085,22 @@
+ 		const uint32_t namelen = (uint32_t)strlen(DPCLASS_NAME), vlen = 1;
+ 		int fd;
+ 
+-		if (lstat(path, &st) == 0 && ((st.st_mode & S_IFMT) == S_IFREG || (st.st_mode & S_IFMT) == S_IFDIR) && used + 8 + namelen + vlen <= XPACK &&
+-		    (fd = open(path, O_RDONLY, 0)) >= 0) {
++		if (lstat(path, &st) != 0 || ((st.st_mode & S_IFMT) != S_IFREG && (st.st_mode & S_IFMT) != S_IFDIR) ||
++		    used + 8 + namelen + vlen + 8 + strlen(IDS_NAME) + sizeof(ids) > XPACK ||
++		    (fd = open(path, O_RDONLY | VS_O_NOFOLLOW, 0)) < 0) {
++			return attr_error("open for protection metadata");
++		}
++		{
+ 			const long cls = mini_syscall(SYS_FCNTL, fd, F_GETPROTECTIONCLASS, 0, 0, 0, 0);
+ 
+ 			uint32_t got[2] = { 0, 0 };
+ 
+-			(void)mini_syscall(SYS_FFSCTL, fd, RAMFSIOC_GET_DOCID, (long)&got[0], 0, 0, 0);
+-			(void)mini_syscall(SYS_FFSCTL, fd, RAMFSIOC_GET_GENCOUNT, (long)&got[1], 0, 0, 0);
++			if (cls < 0 || cls >= 256 ||
++			    mini_syscall(SYS_FFSCTL, fd, RAMFSIOC_GET_DOCID, (long)&got[0], 0, 0, 0) < 0 ||
++			    mini_syscall(SYS_FFSCTL, fd, RAMFSIOC_GET_GENCOUNT, (long)&got[1], 0, 0, 0) < 0) {
++				close(fd);
++				return attr_error("protection class, document ID or generation");
++			}
+ 			close(fd);
+ 			if (cls > 0 && cls < 256) {
+ 				const uint8_t one = (uint8_t)cls;
+@@ -996,7 +1138,13 @@
+ 	uint64_t size = 0;
+ 	const void *tail = NULL;
+ 	int in_fd = -1;
+-
++	const uint64_t start = stream_bytes;
++
++	if ((st->st_mode & S_IFMT) != S_IFDIR &&
++	    ((st->st_mode & S_IFMT) != S_IFREG || !st->st_nlink || st->st_size < 0 ||
++	    (st->st_nlink != 1 && (!below(relative, PHOTOS) || !strcmp(relative, DB) || !strcmp(relative, DB "-wal"))))) {
++		return walk_error("unsupported file type or link count", 0);
++	}
+ 	switch (st->st_mode & S_IFMT) {
+ 	case S_IFDIR:
+ 		kind = ENT_DIR;
+@@ -1030,16 +1178,16 @@
+ 		 */
+ 		in_fd = open(path, O_RDONLY | VS_O_NOFOLLOW, 0);
+ 		if (in_fd < 0) {
+-			return 1;       /* gone, or not ours to read: it is not in the archive */
++			return walk_error("open file", errno);
+ 		}
+ 		{
+ 			struct stat now;
+ 
+-			if (fstat(in_fd, &now) != 0 || now.st_dev != st->st_dev || now.st_ino != st->st_ino ||
++			if (fstat(in_fd, &now) != 0 || !same_file(&now, st) ||
+ 			    (now.st_mode & S_IFMT) != S_IFREG) {
+ 				close(in_fd);
+ 				changed_under++;
+-				return 1;
++				return walk_error("changed before open", 0);
+ 			}
+ 			size = (uint64_t)now.st_size;
+ 			/* (the name the inode's other names will be links to: this one, now that it is certain to be packed) */
+@@ -1070,18 +1218,37 @@
+ 	{
+ 		uint64_t xlen = pack_xattrs(&e.nxattr);
+ 
+-		if (!out(&e, sizeof(e)) || !out(relative, e.pathlen) || !out(xpack, xlen)) {
++		if (xlen > XPACK || !out(&e, sizeof(e)) || !out(relative, e.pathlen) || !out(xpack, xlen)) {
+ 			if (in_fd >= 0) {
+ 				close(in_fd);
+ 			}
+-			return 0;
++			return walk_error("entry metadata or second pass mismatch", errno);
++		}
++	}
++	/* A RAM-only copy of each file is kept through the final readback.
++	 * The second walk also compares metadata, the list of filenames,
++	 * and both the SQLite database and its WAL, down to the last byte. */
++	if (staging == 1 && kind == ENT_FILE) {
++		if (nfiles >= sizeof(files) / sizeof(files[0])) {
++			close(in_fd);
++			return walk_error("too many media files", errno);
++		}
++		files[nfiles++] = (struct file_position){ (uint32_t)start, (uint32_t)stream_bytes };
++		if (camera_asset(relative) && size != 0) {
++			originals++;
++		}
++		if (strcmp(relative, DB) == 0) {
++			db_seen = size >= 100;
++		}
++		if (strcmp(relative, DB "-wal") == 0) {
++			wal_seen = 1;
+ 		}
+ 	}
+ 	if (tail != NULL && !out(tail, size)) {
+ 		if (in_fd >= 0) {
+ 			close(in_fd);
+ 		}
+-		return 0;
++		return walk_error("link target changed", errno);
+ 	}
+ 	if (in_fd >= 0) {
+ 		static uint8_t piece[256 * 1024];
+@@ -1092,20 +1259,28 @@
+ 			ssize_t got = read(in_fd, piece, (size_t)want);
+ 
+ 			if (got <= 0) {
+-				/* the file shrank under us: the rest is zeros, so the archive stays whole */
+-				memset(piece, 0, (size_t)want);
+-				got = (ssize_t)want;
++				close(in_fd);
++				return walk_error("short read", errno);
+ 			}
+ 			if (!out(piece, (uint64_t)got)) {
+ 				close(in_fd);
+-				return 0;
++				return walk_error("file contents changed or over capacity", errno);
+ 			}
+ 			left -= (uint64_t)got;
+ 		}
+-		close(in_fd);
++		struct stat now;
++		int stable = fstat(in_fd, &now) == 0 && same_file(&now, st) &&
++		    lstat(path, &now) == 0 && same_file(&now, st);
++		if (close(in_fd) != 0 || !stable) {
++			return walk_error("file changed during read", errno);
++		}
++		if (staging == 1 && !strcmp(relative, DB) &&
++		    (size < 100 || memcmp(snapshot + files[nfiles - 1].payload, "SQLite format 3", 16))) {
++			return walk_error("invalid SQLite format header", errno);
++		}
+ 	}
+ 	if (!out_pad()) {
+-		return 0;
++		return walk_error("padding or capacity", errno);
+ 	}
+ 	entries++;
+ 	return 1;
+@@ -1187,6 +1362,10 @@
+ 			arena_used += len + 1;
+ 		}
+ 	}
++	if (n < 0) {
++		walk_error("getdirentries", errno);
++		return -1;
++	}
+ 	sort_names(name_at + mark_n, names_used - mark_n);
+ 	return (long)(names_used - mark_n);
+ }
+@@ -1201,7 +1380,16 @@
+ 	size_t base = strlen(path), rbase = strlen(relative);
+ 	int dir_fd, ok = 1;
+ 
+-	if (lstat(path, &st) != 0) {
++	/* SQLite rebuilds the shared-memory WAL index after a cold start. */
++	if (!strcmp(relative, DB "-shm")) {
++		return 1;
++	}
++	errno = 0;
++	if (!strcmp(relative, DB "-journal") || lstat(path, &st) != 0) {
++		return walk_error("lstat or active rollback journal", errno);
++	}
++	if (below(relative, PHOTOS) && ((st.st_mode & S_IFMT) == S_IFSOCK || (st.st_mode & S_IFMT) == S_IFIFO)) {
++		printf("camera-store: transient endpoint %s omitted\n", path);
+ 		return 1;
+ 	}
+ 	if (relative[0] != 0 && !pack_one(relative, &st)) {
+@@ -1212,10 +1400,10 @@
+ 	}
+ 	if (depth >= MAX_DEPTH) {
+ 		printf("var_store: %s: deeper than this program walks\n", path);
+-		return 1;
++		return 0;
+ 	}
+ 	if ((dir_fd = open(path, O_RDONLY | O_DIRECTORY | VS_O_NOFOLLOW, 0)) < 0) {
+-		return 1;       /* (gone, or swapped for a link meanwhile: not followed out of the tree) */
++		return walk_error("open directory", errno);
+ 	}
+ 	depth++;
+ 	{
+@@ -1238,7 +1426,8 @@
+ 
+ 			if (base + 1 + strlen(name) >= MAX_PATH || rbase + 1 + strlen(name) >= MAX_PATH) {
+ 				printf("var_store: %s/%s: the path is too long\n", path, name);
+-				continue;
++				ok = 0;
++				break;
+ 			}
+ 			path[base] = '/';
+ 			strcpy(path + base + 1, name);
+@@ -1256,9 +1445,15 @@
+ 		names_used = mark_n;
+ 	}
+ 	depth--;
+-	close(dir_fd);
+-	if (ok && relative[0] != 0 && lstat(path, &st) == 0) {
+-		ok = pack_dirtime(relative, &st);
++	struct stat now;
++	if (close(dir_fd) != 0 || lstat(path, &now) || !same_file(&now, &st)) {
++		return walk_error("changed directory", errno);
++	}
++	if (ok && relative[0] != 0) {
++		ok = pack_dirtime(relative, &now);
++		if (!ok) {
++			walk_error("directory time changed", 0);
++		}
+ 	}
+ 	return ok;
+ }
+@@ -1458,6 +1653,7 @@
+  * One entry out of the archive and into /private/var. make: with 0, the entry is only read past
+  * (the first pass, which proves the archive's checksum before anything is made).
+  */
++static uint32_t entry_kind;
+ static int verifying;                   /* var_store verify: compare, make nothing */
+ static uint64_t verified_same, verified_differ, verified_missing;
+ 
+@@ -1484,6 +1680,7 @@
+ 		return 0;
+ 	}
+ 	relative[e.pathlen] = 0;
++	entry_kind = e.kind;
+ 	int check = verifying && e.kind == ENT_FILE;
+ 	if (!whole_path(relative, e.pathlen)) {
+ 		printf("var_store: invalid path in archive\n");
+@@ -1662,6 +1859,19 @@
+ 	if (e.kind == ENT_FILE) {
+ 		static uint8_t piece[256 * 1024];
+ 		uint64_t left = e.size, in_file = 0;
++		const uint8_t *original = NULL;
++		if (checking_source && (below(relative, DCIM) || (!catalogue_only && (below(relative, PHOTOS "/Mutations") ||
++		    below(relative, PHOTOS "/Originals") || below(relative, PHOTOS "/CPLAssets"))))) {
++			original = preserved(relative, &e);
++			if (!original) {
++				printf("camera-store: an original is absent or has changed\n");
++				return 0;
++			}
++			if (camera_asset(relative) && e.size != 0) {
++				prior_originals++;
++			}
++		}
++
+ 
+ 		while (left > 0) {
+ 			uint64_t want = left > sizeof(piece) ? sizeof(piece) : left, done = 0;
+@@ -1669,6 +1879,10 @@
+ 			if (!in(piece, want)) {
+ 				ok = 0;
+ 				break;
++			}
++			if (original && memcmp(original + (e.size - left), piece, (size_t)want)) {
++				printf("camera-store: an original differs from the active slot\n");
++				return 0;
+ 			}
+ 			if (check_fd >= 0 && !differs) {
+ 				static uint8_t here[256 * 1024];
+@@ -2262,8 +2476,8 @@
+ 	       complete == 1;
+ }
+ 
+-int
+-main(int argc, char **argv, char **envp)
++static int __attribute__((unused))
++archive_main(int argc, char **argv, char **envp)
+ {
+ 	const char *what = argc > 1 ? argv[1] : "show";
+ 	int ok, handoff;
+@@ -2409,3 +2623,387 @@
+ 	close(fd);
+ 	return ok ? 0 : 1;
+ }
++
++/* Only the two camera subtrees change. Keep the rest of the verified
++ * archive byte-for-byte, including the container ACLs, LaunchServices
++ * identity, app state and everything else under mobile/Media. */
++struct subtree {
++	const char *root;
++	uint64_t from, until, count;
++	uint32_t before_crc, after_crc;
++	uint64_t start, size;
++};
++static struct subtree trees[] = { { .root = DCIM }, { .root = PHOTOS } };
++
++
++static int
++rejected(const char *step)
++{
++	printf("camera-store: failed at %s (errno %d)\n", step, errno);
++	return 0;
++}
++
++static int
++database_state(struct stat *db, struct stat *wal)
++{
++	struct stat journal;
++	if (lstat(ROOT "/" DB, db) || (db->st_mode & S_IFMT) != S_IFREG ||
++	    lstat(ROOT "/" DB "-journal", &journal) == 0 || errno != 2 /* ENOENT */) {
++		return 0;
++	}
++	if (lstat(ROOT "/" DB "-wal", wal) == 0) {
++		return (wal->st_mode & S_IFMT) == S_IFREG;
++	}
++	if (errno != 2) {
++		return 0;
++	}
++	memset(wal, 0, sizeof(*wal));
++	return 1;
++}
++
++/* Never follow an alternate PhotoData tree. If one of its ancillary
++ * entries cannot be read, keep that part of the old archive unmodified.
++ * The catalogue and WAL still have to pass the same two independent
++ * reads, alongside all DCIM files, with no deferred device writes. */
++static int
++pack_catalogue(int with_wal)
++{
++	strcpy(path, ROOT "/" DB);
++	if (!pack_tree(DB)) {
++		return 0;
++	}
++	if (with_wal) {
++		strcpy(path, ROOT "/" DB "-wal");
++		if (!pack_tree(DB "-wal")) {
++			return 0;
++		}
++	}
++	return 1;
++}
++
++static int
++take_snapshot(void)
++{
++	struct stat db, wal, now_db, now_wal, parent;
++	unsigned attempts = 3;
++
++	if (lstat(ROOT "/mobile", &parent) || (parent.st_mode & S_IFMT) != S_IFDIR ||
++	    lstat(ROOT "/mobile/Media", &parent) || (parent.st_mode & S_IFMT) != S_IFDIR ||
++	    lstat(ROOT "/" PHOTOS, &parent) || (parent.st_mode & S_IFMT) != S_IFDIR) {
++		return rejected("Media parent directories");
++	}
++	while (attempts--) {
++		int same = database_state(&db, &wal);
++		if (!same) {
++			rejected("Photos.sqlite, WAL or rollback journal");
++		}
++		nfiles = originals = db_seen = wal_seen = 0;
++		ancillary_failure = 0;
++		for (staging = 1; same && staging <= 2; staging++) {
++			entries = stream_bytes = 0;
++			memset(links, 0, LINKS * sizeof(*links));
++			arena_used = names_used = skipped_big = changed_under = 0;
++			for (unsigned i = 0; i < 2; i++) {
++				struct subtree *tree = &trees[i];
++				uint64_t start = stream_bytes;
++				strcpy(path, ROOT "/");
++				strcpy(path + sizeof(ROOT), tree->root);
++				if (lstat(path, &parent) || (parent.st_mode & S_IFMT) != S_IFDIR ||
++				    !(catalogue_only && i == 1 ? pack_catalogue(wal.st_mode != 0) : pack_tree(tree->root)) ||
++				    skipped_big || changed_under) {
++					printf("camera-store: walk %d of %s failed (errno %d, oversized %llu, changed %u)\n",
++					    staging, tree->root, errno, (unsigned long long)skipped_big, changed_under);
++					same = 0;
++					break;
++				}
++				if (staging == 1) {
++					tree->start = start;
++					tree->size = stream_bytes - start;
++				} else if (start != tree->start || stream_bytes - start != tree->size) {
++					same = 0;
++					break;
++				}
++			}
++			if (staging == 1) {
++				snapshot_size = stream_bytes;
++			}
++		}
++		staging = 0;
++		if (same && db_seen && wal_seen == (wal.st_mode != 0) && database_state(&now_db, &now_wal) &&
++		    same_file(&db, &now_db) && same_file(&wal, &now_wal)) {
++			printf("camera-store: stable DCIM=%u DB=%llu WAL=%llu snapshot=%llu\n", originals,
++			    (unsigned long long)db.st_size, (unsigned long long)wal.st_size, (unsigned long long)snapshot_size);
++			return originals != 0;
++		}
++		printf("camera-store: incomplete or changing Media, %u retries left\n", attempts);
++		if (attempts) {
++			usleep(500000);
++		}
++	}
++	if (!catalogue_only && ancillary_failure) {
++		catalogue_only = 1;
++		printf("camera-store: preserving prior ancillary PhotoData, retrying DCIM + Photos.sqlite + WAL\n");
++		return take_snapshot();
++	}
++	return 0;
++}
++
++/* Index only complete, contiguous, ordered subtrees in the active slot.
++ * Record CRC checkpoints for the three byte ranges copied unchanged. */
++static int
++inspect_source(const struct head *h)
++{
++	unsigned next = 0, db_parts = 0;
++	int inside = 0;
++	stream_start((int)h->slot, h->bytes);
++	checking_source = 1;
++	for (uint64_t i = 0; i < h->entries; i++) {
++		uint64_t start = stream_bytes;
++		uint32_t crc = stream_crc;
++		if (!unpack_one(0)) {
++			printf("camera-store: inspect_source failed at entry %llu offset %llu\n",
++			    (unsigned long long)i, (unsigned long long)start);
++			return 0;
++		}
++		const char *relative = path + sizeof(ROOT);
++		if (catalogue_only && next >= 1) {
++			struct subtree *t = &trees[1];
++			int main = !strcmp(relative, DB), shm = !strcmp(relative, DB "-shm");
++			int wal = !strcmp(relative, DB "-wal");
++			if (!strcmp(relative, DB "-journal") || !strcmp(relative, DCIM) || below(relative, DCIM)) {
++				return rejected("unexpected source entry");
++			}
++			if (main || shm || wal) {
++				unsigned bit = main ? 1 : shm ? 2 : 4;
++				if (entry_kind != ENT_FILE || (db_parts & bit) || (main ? db_parts != 0 :
++				    !(db_parts & 1) || start != t->until)) {
++					return rejected("non-contiguous or duplicate Photos catalogue");
++				}
++				if (main) {
++					t->from = start;
++					t->before_crc = crc;
++					next = 2;
++				}
++				db_parts |= bit;
++				t->until = stream_bytes;
++				t->after_crc = stream_crc;
++				t->count++;
++			}
++			continue;
++		}
++		if (next < 2 && !strcmp(relative, trees[next].root)) {
++			struct subtree *t = &trees[next];
++			if (!inside && entry_kind == ENT_DIR) {
++				t->from = start;
++				t->before_crc = crc;
++				inside = 1;
++			} else if (inside && entry_kind == ENT_DIRTIME) {
++				t->until = stream_bytes;
++				t->after_crc = stream_crc;
++				inside = 0;
++				next++;
++			} else {
++				return 0;
++			}
++			t->count++;
++		} else if (inside) {
++			if (!below(relative, trees[next].root) || entry_kind == ENT_SYMLINK ||
++			    (next == 0 && entry_kind == ENT_HARDLINK)) {
++				return 0;
++			}
++			trees[next].count++;
++		} else if (below(relative, DCIM) || below(relative, PHOTOS) || !strcmp(relative, DCIM) || !strcmp(relative, PHOTOS)) {
++			return 0;
++		}
++	}
++	checking_source = 0;
++	if (next != 2 || inside || stream_left != 0 || (stream_crc ^ 0xffffffffu) != h->crc) {
++		printf("camera-store: inspect_source found %u trees, %llu bytes left, crc %08x expected %08x\n",
++		    next, (unsigned long long)stream_left, stream_crc ^ 0xffffffffu, h->crc);
++		return 0;
++	}
++	return 1;
++}
++
++static int
++copy_range(int source, uint64_t start, uint64_t end, uint32_t crc, uint32_t expected)
++{
++	static uint8_t bytes[BUFFER];
++	while (start < end) {
++		uint64_t skip = start % BLOCK;
++		uint64_t n = end - start;
++		if (n > BUFFER - skip) {
++			n = BUFFER - skip;
++		}
++		uint64_t rounded = (skip + n + BLOCK - 1) & ~(uint64_t)(BLOCK - 1);
++		if (!device_read(slot_at(source) + BLOCK + (off_t)(start - skip), bytes, rounded) ||
++		    !out(bytes + skip, n)) {
++			return 0;
++		}
++		crc = crc_add(crc, bytes + skip, n);
++		start += n;
++	}
++	return crc == expected;
++}
++
++static int
++header_matches(const struct head *expected)
++{
++	struct head actual;
++	return read_head((int)expected->slot, &actual) && !memcmp(&actual, expected, sizeof(actual));
++}
++
++static int
++camera_save(void)
++{
++	static uint8_t header[BLOCK];
++	struct head old = {0}, h;
++	struct timeval now;
++	int source = newest(&old);
++	if (source < 0 || device_read_failed || damaged_header || !old.generation ||
++	    old.generation == UINT64_MAX || !old.bytes || !old.entries || !load_complete()) {
++		return rejected("active header or restore marker");
++	}
++	struct head other;
++	if ((read_head(1 - source, &other) && (!other.generation || !other.bytes || !other.entries ||
++	    other.generation >= old.generation)) || device_read_failed || damaged_header) {
++		return rejected("inactive header or generation order");
++	}
++	printf("camera-store: inspecting slot %d generation %llu\n", source, (unsigned long long)old.generation);
++	if (!take_snapshot()) {
++		return rejected("stable camera snapshot");
++	}
++	if (!inspect_source(&old) || device_read_failed || !header_matches(&old)) {
++		return rejected("inspect_source or active header recheck");
++	}
++	if (originals <= prior_originals) {
++		printf("camera-store: no new DCIM originals\n");
++		return 0;
++	}
++	h = old;
++	h.slot = (uint32_t)(1 - source);
++	h.generation++;
++	h.entries += entries;
++	h.bytes += snapshot_size;
++	for (unsigned i = 0; i < 2; i++) {
++		h.entries -= trees[i].count;
++		h.bytes -= trees[i].until - trees[i].from;
++	}
++	if (h.bytes > SLOT_BYTES - BLOCK || !load_complete() || gettimeofday(&now, NULL) != 0) {
++		return rejected("slot capacity, restore marker or timestamp");
++	}
++	h.seconds = (uint64_t)now.tv_sec;
++	target = (int)h.slot;
++	printf("camera-store: staging slot %d generation %llu bytes %llu\n", target,
++	    (unsigned long long)h.generation, (unsigned long long)h.bytes);
++	if (!device_write(slot_at(target), header, BLOCK)) {
++		return rejected("invalidating the inactive header");
++	}
++	stream_start(target, 0);
++	uint64_t begin = 0;
++	uint32_t crc = 0xffffffffu;
++	for (unsigned i = 0; i < 2; i++) {
++		const struct subtree *t = &trees[i];
++		if (!copy_range(source, begin, t->from, crc, t->before_crc) ||
++		    !out(snapshot + t->start, t->size)) {
++			return rejected("copying verified source spans and Media");
++		}
++		begin = t->until;
++		crc = t->after_crc;
++	}
++	if (!copy_range(source, begin, old.bytes, crc, old.crc ^ 0xffffffffu) ||
++	    stream_bytes != h.bytes || !out_flush(1) || device_read_failed) {
++		return rejected("archive tail, byte count or flush");
++	}
++	h.crc = stream_crc ^ 0xffffffffu;
++	h.head_crc = head_checksum(&h);
++	/* The slot still has a zero header. Re-read all entries from the
++	 * device using the boot reader, and check the active header again. */
++	printf("camera-store: verifying slot %d before publishing\n", target);
++	if (!pass(&h, 0) || !header_matches(&old) || device_read_failed || !load_complete()) {
++		return rejected("full archive readback or active header recheck");
++	}
++	memcpy(header, &h, sizeof(h));
++	if (!device_write(slot_at(target), header, BLOCK) || !header_matches(&h)) {
++		return rejected("publishing or reading back the final header");
++	}
++	printf("camera-store: committed slot %d generation %llu entries %llu bytes %llu crc %08x\n", target,
++	    (unsigned long long)h.generation, (unsigned long long)h.entries, (unsigned long long)h.bytes, h.crc);
++	return 1;
++}
++
++static int
++run_camera_save(void)
++{
++	int pid = 0, ok = 0;
++	if (!load_complete() || !claim()) {
++		return rejected("restore marker or kern.darwin.var_busy claim");
++	}
++	if (sysctl_int("kern.darwin.var_busy", &pid) == 0 && pid == getpid() &&
++	    (fd = open(DEVICE, O_RDWR, 0)) >= 0) {
++		buffer = mmap(NULL, BUFFER, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
++		already = mmap(NULL, BUFFER, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
++		/* Anonymous pages are allocated on first touch, not for unused capacity. */
++		links = mmap(NULL, LINKS * sizeof(*links), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
++		snapshot = mmap(NULL, SLOT_BYTES - BLOCK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
++		if (buffer != MAP_FAILED && already != MAP_FAILED && links != MAP_FAILED && snapshot != MAP_FAILED) {
++			ok = camera_save();
++		} else {
++			printf("camera-store: mmap failed buffer=%d compare=%d links=%d snapshot=%d errno=%d\n",
++			    buffer == MAP_FAILED, already == MAP_FAILED, links == MAP_FAILED, snapshot == MAP_FAILED, errno);
++		}
++		close(fd);
++	} else {
++		rejected("writer PID check or open /dev/rufs_darwin");
++	}
++	release();
++	return ok;
++}
++
++int
++main(int argc, char **argv, char **envp)
++{
++	(void)envp;
++	int console = open("/dev/console", O_WRONLY, 0);
++	if (console < 0 || (console != 1 && dup2(console, 1) < 0)) {
++		return 1;
++	}
++	if (console != 1) {
++		close(console);
++	}
++	if (argc != 2 || (strcmp(argv[1], "save") && strcmp(argv[1], "watch")) ||
++	    getuid() != 0 || !boot_arg_is("var_store", "1") || !boot_arg_is("ufs_write", "1") ||
++	    !boot_arg_is("ufs_native", "0") || keychain_kept() || load_skipped_any() ||
++	    var_on_flash() || !load_complete()) {
++		printf("camera-store: refused, expected a complete RAM restore and an archive-only profile\n");
++		return 1;
++	}
++	int watch_stop = !strcmp(argv[1], "watch");
++	crc_init();
++	if (watch_stop) {
++		int state;
++		if (sysctl_int(SAVE_SYSCTL, &state) || state != VAR_SAVE_NONE ||
++		    sysctl_set_int(SAVE_SYSCTL, VAR_SAVE_IDLE)) {
++			printf("camera-store: registration failed\n");
++			return 1;
++		}
++		printf("camera-store: waiting for stop\n");
++		do {
++			usleep(100000);
++			if (sysctl_int(SAVE_SYSCTL, &state)) {
++				return 1;
++			}
++		} while (state == VAR_SAVE_IDLE);
++		if (state != VAR_SAVE_WANTED) {
++			return 1;
++		}
++	}
++	int ok = run_camera_save();
++	if (!ok) {
++		printf("camera-store: no confirmed commit, check both slots\n");
++	}
++	if (watch_stop && sysctl_set_int(SAVE_SYSCTL, VAR_SAVE_DONE)) {
++		return 1;
++	}
++	return ok ? 0 : 1;
++}

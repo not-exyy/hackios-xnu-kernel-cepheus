@@ -37,7 +37,7 @@
  *            amplifiers stay off for that too.) On their way the samples go through the speakers'
  *            guard (board/guard.c), in place of the DSP's speaker protection that Android has:
  *            sound_gain eighths of a dB of gain (default and most 96, 12 dB: Darwin's own processing
- *            keeps its top that far under full scale), a high-pass filter, three averages of the
+ *            keeps its top that far under full scale, with a default and cap of 48 or 6 dB on Cepheus), a high-pass filter, three averages of the
  *            power at the speakers and a peak limiter. sound_guard_as=N, for a test: the guard
  *            reckons the amplifiers N eighths of a dB under Android's level (louder than they are)
  *            and holds back as it would there -- with sound_below=720 (the amplifiers at -90 dB)
@@ -108,6 +108,7 @@ static uint32_t guard_as = UINT32_MAX;  /* boot-arg sound_guard_as=N: the guard 
  */
 static bool cepheus_audio;
 #define CEPHEUS_SPEAKER_BELOW (12u * 8)
+#define CEPHEUS_PCM_GAIN      (6u * 8)
 
 static bool
 cirrus_prepare(__unused const uint8_t *acf, __unused uint64_t size)
@@ -1459,7 +1460,8 @@ watch(void)
 					say("sound: the amplifiers' watch asks for %u.%03u dB less (it was %u.%03u)\n", wanted / 8, wanted % 8 * 125,
 					    monitor / 8, monitor % 8 * 125);
 					monitor = wanted;
-					hakios_guard_monitor(monitor);
+					/* Cancel Cepheus PCM gain as well during a temperature warning. */
+					hakios_guard_monitor(monitor && cepheus_audio ? monitor + gain : monitor);
 				}
 			}
 		}
@@ -1678,6 +1680,7 @@ hakios_sound_dsp_up(void)
 	if (cepheus_audio) {
 		speaker = &cs35l41_ops;
 		below = CEPHEUS_SPEAKER_BELOW;
+		gain = CEPHEUS_PCM_GAIN;
 	}
 	if (level > 4) {
 		level = 4;
@@ -1699,7 +1702,8 @@ hakios_sound_dsp_up(void)
 	PE_parse_boot_argn("sound_gain", &gain, sizeof(gain));
 	if (cepheus_audio) {
 		below = below < CEPHEUS_SPEAKER_BELOW ? CEPHEUS_SPEAKER_BELOW : below;
-		gain = 0;
+		/* Restore some PCM headroom inside the limiter, with the same amplifier ceiling. */
+		gain = gain > CEPHEUS_PCM_GAIN ? CEPHEUS_PCM_GAIN : gain;
 	}
 	if (gain > HAKIOS_GUARD_MAX_GAIN) {
 		gain = HAKIOS_GUARD_MAX_GAIN;

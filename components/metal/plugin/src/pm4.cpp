@@ -31,6 +31,11 @@ Header decode(uint32_t word) {
 
 std::vector<std::pair<uint32_t, uint32_t>> ibRuns(const std::vector<uint32_t>& words, uint32_t max) {
     std::vector<std::pair<uint32_t, uint32_t>> runs;
+    // The input is a stream of whole packets. Find packet boundaries only when it needs splitting.
+    if (!words.empty() && words.size() <= max) {
+        runs.emplace_back(0, uint32_t(words.size()));
+        return runs;
+    }
     uint32_t start = 0;
     for (size_t i = 0; i < words.size();) {
         const size_t next = i + 1 + decode(words[i]).count;   // (a packet is at most 1 + kMaxType7Count words, far below MAX)

@@ -1,0 +1,98 @@
+--- a/drivers/iokit/MiniIOMobileFramebuffer.cpp
++++ b/drivers/iokit/MiniIOMobileFramebuffer.cpp
+@@ -179,6 +179,7 @@
+  * frames took over 16.7 ms, the copy's memory traffic beside the GPU's. Off by default.
+  */
+ static TUNABLE(uint32_t, gDoubleBuffer, "fb_double", 0);
++static TUNABLE(uint32_t, gCepheusWarmth, "fb_warmth", 0);
+ /*
+  * Boot-arg fb_threads=N (1 to 8): so many processors scale a frame onto the panel together (see
+  * drawRows()). Three by default: a frame is in the panel's memory 3 ms after its turn instead of 9
+@@ -501,6 +502,39 @@
+ 	return rb | ga;
+ }
+ 
++/*
++ * Adapted 2026-12-24 from hxfuxyy/iPadOS-nabu d625f98,
++ * drivers/board/dpu_pcc.h (APSL-2.0). Use only the Q15 transfer curve.
++ * The Pad 5 DSPP register writes and flush sequence do not apply here.
++ */
++struct CepheusTint {
++	uint32_t green, blue;
++
++	void configure(uint32_t warmth)
++	{
++		const uint32_t one = 1u << 15;
++		const uint32_t level = warmth > 1000 ? 1000 : warmth;
++		green = one - (one * 22u * level + 50000u) / 100000u;
++		blue = one - (one * 52u * level + 50000u) / 100000u;
++	}
++
++	bool enabled() const
++	{
++		return blue < (1u << 15);
++	}
++
++	/* Little-endian BGRA. Only the copy presented to GOP is changed. */
++	void copy(volatile uint32_t *out, const uint32_t *in, size_t count) const
++	{
++		for (size_t i = 0; i < count; i++) {
++			const uint32_t pixel = in[i];
++			const uint32_t g = (((pixel >> 8) & 255u) * green + 16384u) >> 15;
++			const uint32_t b = ((pixel & 255u) * blue + 16384u) >> 15;
++			out[i] = (pixel & 0xffff0000u) | (g << 8) | b;
++		}
++	}
++};
++
+ /* Rows from the copy in memory to the panel: as they are, or darkened (aligned 32-bit stores only). */
+ static void
+ toPanel(uint8_t * to, const uint8_t * from, size_t bytes, uint32_t dim)
+@@ -544,6 +578,7 @@
+ public:
+ 	IOLock *        fLock;
+ 	uint8_t *       fBase;                  /* the boot framebuffer: the panel */
++	CepheusTint     fTint;                  /* immutable once worker threads start */
+ 	uint8_t *       fBackBuffer;            /* RAM backbuffer for tear-free double buffering */
+ 	IOBufferMemoryDescriptor * fBackBufferDescriptor;
+ 	uint32_t        fPanelDim;              /* scale used for the last complete copy */
+@@ -1033,7 +1068,11 @@
+ 	if (gPanelTE && hakios_board_has(HAKIOS_HAS_GPU_A640)) {
+ 		IOLog("fb-te: phase source %s\n", hakios_display_te_start() ? "GPIO8" : "unavailable");
+ 	}
+-	if (gDoubleBuffer || hakios_backlight_soft()) {
++	/* Require a validated Mi 9 command-mode path, with no direct page flips.
++	 * A persistent, untinted source keeps repeated partial updates stable. */
++	const bool tint = gPanel.cepheus && fFlipCount == 0 && !hakios_backlight_soft() &&
++	    gCepheusWarmth > 0 && gCepheusWarmth <= 1000;
++	if (gDoubleBuffer || hakios_backlight_soft() || tint) {
+ 		vm_size_t backBufferSize = (vm_size_t) fPanelHeight * fRowBytes;
+ 		IOBufferMemoryDescriptor * memory = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
+ 		    kIODirectionInOut, backBufferSize, 64);
+@@ -1051,6 +1090,11 @@
+ 	} else {
+ 		fBackBuffer = NULL;
+ 		fBackBufferDescriptor = NULL;
++	}
++	fTint.configure(tint && fBackBuffer != NULL ? gCepheusWarmth : 0);
++	if (gCepheusWarmth) {
++		IOLog("fb-scan: Cepheus software warmth %u (requested %u)\n",
++		    fTint.enabled() ? gCepheusWarmth : 0, gCepheusWarmth);
+ 	}
+ 	if (fBackBuffer != NULL && hakios_backlight_soft()) {
+ 		fLightCall = thread_call_allocate(&IOMobileFramebuffer::lightCall, this);
+@@ -2232,7 +2276,13 @@
+ 		const uint32_t y1 = y0 + stripe < fPanelHeight ? y0 + stripe : fPanelHeight;
+ 		const size_t offset = (size_t)y0 * fRowBytes;
+ 		const bool timely = scanWaitRows((int32_t)y0, (int32_t)y1, target);
+-		toPanel(fBase + offset, fBackBuffer + offset, (size_t)(y1 - y0) * fRowBytes, dim);
++		const size_t bytes = (size_t)(y1 - y0) * fRowBytes;
++		if (fTint.enabled() && dim >= 256) {
++			fTint.copy((volatile uint32_t *)(fBase + offset),
++			    (const uint32_t *)(fBackBuffer + offset), bytes / sizeof(uint32_t));
++		} else {
++			toPanel(fBase + offset, fBackBuffer + offset, bytes, dim);
++		}
+ 		if (!scanInTime((int32_t)y0, target) || !timely) {
+ 			__atomic_fetch_add(&fScanLate, 1, __ATOMIC_RELAXED);
+ 		}

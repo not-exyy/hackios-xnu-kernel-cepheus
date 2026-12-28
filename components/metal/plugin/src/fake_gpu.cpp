@@ -430,7 +430,7 @@ bool FakeGpu::loadState(uint32_t opcode, const uint32_t* p, uint32_t count) {
     }
     uint32_t unitBytes = texBlock ? (type == ST6_SHADER ? 16 : 64) : type == ST6_SHADER ? 128 : type == ST6_CONSTANTS ? 16 : type == ST6_UBO ? 8 : 64;
     if (!texBlock && type == ST6_SHADER && units > kInstrCacheSize) {
-        fault(text("a program preload of %llu units: 128 hangs this GPU, the instruction cache holds %llu", units, kInstrCacheSize));
+        fault(text("a program preload of %llu units: the instruction cache holds %llu", units, kInstrCacheSize));
         return false;
     }
     uint64_t from = 0;

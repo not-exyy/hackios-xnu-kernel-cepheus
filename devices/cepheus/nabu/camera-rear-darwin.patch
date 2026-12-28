@@ -1,0 +1,295 @@
+--- a/arch/arm64/boot/dts/cepheus/board.dts
++++ b/arch/arm64/boot/dts/cepheus/board.dts
+@@ -47,6 +47,8 @@
+ 	// file, which is not in this repository.
+ 	camera {
+ 		darwin-front = "front";
++		darwin-sensor = "main";
++		test-sensor = "front";
+ 
+ 		sensor@0 {
+ 			name = "front";
+@@ -64,6 +66,38 @@
+ 			vana = "rail bobc1 3008mV";
+ 			vana-gpio = <118>;
+ 			vdig = "rail ldoa17 3000mV";
++			vio = "gpio132 1800mV 135us";
++		};
++
++		// Slots 1 and 2 below are Darwin IDs. The stock Semco modules
++		// are cam-sensor@0 and @3 respectively. Both have roll 90.
++		sensor@1 {
++			name = "main";
++			chip = "IMX586";
++			cci = <0 1>;
++			pins = <19 20>;
++			reset = <30>;
++			mclk = <1>;
++			mclk-pin = <14>;
++			csiphy = <1>;
++			vana = "rail smpa5 1904mV";
++			vdig = "rail ldoa17 2856mV";
++			vdig-gpio = <59>;
++			vio = "gpio132 1800mV 135us";
++		};
++
++		sensor@2 {
++			name = "ultrawide";
++			chip = "IMX481";
++			cci = <0 0>;
++			pins = <17 18>;
++			reset = <28>;
++			mclk = <0>;
++			mclk-pin = <13>;
++			csiphy = <0>;
++			vana = "rail bobc1 3008mV";
++			vana-gpio = <94>;
++			vdig = "rail ldoa17 2856mV";
+ 			vio = "gpio132 1800mV 135us";
+ 		};
+ 	};
+--- a/tools/boards.py
++++ b/tools/boards.py
+@@ -127,10 +127,10 @@
+ # the supply a lens motor may need switched on: an RPMh regulator by its name in the command database, at a voltage
+ FOCUS_SUPPLY = re.compile(r'([a-z]{3,4}[a-z]?[0-9]{1,2}) (\d{3,4})mV')
+ # the sensor chips the camera driver knows (board/camera.c, chips[]: their registers, colour order and gains)
+-CAMERA_CHIPS = ('OV02B10', 'S5KHM2SD', 'OV16A1Q', 'S5K4H7', 'S5K3T1')
++CAMERA_CHIPS = ('OV02B10', 'S5KHM2SD', 'OV16A1Q', 'S5K4H7', 'S5K3T1', 'IMX586', 'IMX481')
+ CAMERA_SENSOR = {'name': (str, True), 'chip': (CAMERA_CHIPS, True), 'cci': ([int], True), 'pins': ([int], True),
+                  'reset': (int, True), 'mclk': (int, True), 'mclk_pin': (int, True), 'csiphy': (int, True),
+-                 'vana': (SUPPLY, False), 'vana_gpio': (int, False), 'vdig': (SUPPLY, False), 'vio': (SUPPLY, False),
++                 'vana': (SUPPLY, False), 'vana_gpio': (int, False), 'vdig': (SUPPLY, False), 'vdig_gpio': (int, False), 'vio': (SUPPLY, False),
+                  'focus_motor': (('dw9800',), False), 'focus_supply': (FOCUS_SUPPLY, False), 'upside_down': (bool, False)}
+ CAMERA_SENSORS_MOST = 4         # (struct darwin_board's room)
+ BOARD_SCHEMA = {
+@@ -584,11 +584,13 @@
+         if not 0 <= sensor['mclk'] < CAMERA_CLOCKS or not 0 <= sensor['csiphy'] < CAMERA_CLOCKS:
+             problems.add(at, f'mclk and csiphy are numbers of camcc\'s clocks and of the CSI receivers: 0 to {CAMERA_CLOCKS - 1}')
+         switches = [supply_of(sensor.get(key))[3] for key in ('vana', 'vdig', 'vio') if supply_of(sensor.get(key))[0] == 2]
+-        if 'vana_gpio' in sensor:
+-            pin = sensor['vana_gpio']
+-            if not 1 <= pin <= 255 or supply_of(sensor.get('vana'))[0] != 3:
+-                problems.add(at, 'vana_gpio is GPIO 1 to 255 downstream of an RPMh analog supply')
+-            switches.append(pin)
++        for rail in ('vana', 'vdig'):
++            key = rail + '_gpio'
++            if key in sensor:
++                pin = sensor[key]
++                if not 1 <= pin <= 255 or supply_of(sensor.get(rail))[0] != 3:
++                    problems.add(at, f'{key} is GPIO 1 to 255 downstream of an RPMh supply')
++                switches.append(pin)
+         wires = list(sensor['pins']) + [sensor['reset'], sensor['mclk_pin']] + switches
+         if any(not 0 <= pin <= 255 for pin in wires) or len(set(wires)) != len(wires):
+             problems.add(at, 'its pins (the bus\'s two, reset, mclk_pin, a supply\'s switch) are different pins of the SoC, 0 to 255')
+@@ -1296,7 +1298,7 @@
+                         f'.focus_motor = {int("focus_motor" in sensor)}, .upside_down = {int(sensor.get("upside_down", False))}, '
+                         f'.focus_supply = {c_string(FOCUS_SUPPLY.fullmatch(sensor["focus_supply"])[1] if "focus_supply" in sensor else "")}, '
+                         f'.focus_mv = {FOCUS_SUPPLY.fullmatch(sensor["focus_supply"])[2] if "focus_supply" in sensor else 0}, '
+-                        f'.vana_gpio = {sensor.get("vana_gpio", 0)},',
++                        f'.vana_gpio = {sensor.get("vana_gpio", 0)}, .vdig_gpio = {sensor.get("vdig_gpio", 0)},',
+                         f'\t\t\t\t  {supplies} }},']
+             out += ['\t\t\t},', '\t\t},']
+         gpu = board.get('gpu')
+--- a/drivers/board/board.h
++++ b/drivers/board/board.h
+@@ -396,6 +396,7 @@
+ 			uint8_t upside_down;            /* 1: its pictures are turned half round from the way Darwin has that camera's */
+ 			char focus_supply[8];           /* the motor's supply, by its RPMh name, when it has to be switched on; "": none */
+ 			uint16_t focus_mv;              /* ... and its voltage */
++			uint16_t vdig_gpio;             /* downstream digital supply switch, 0 if absent */
+ 			uint16_t vana_gpio;             /* active-high switch downstream of the analog rail, 0 if absent */
+ 			struct darwin_camera_supply {
+ 				uint8_t kind;           /* DARWIN_SUPPLY_NONE, _LDO (one of the PMIC's), _GPIO (a pin switches it),
+--- a/drivers/iokit/GenericARMPE.cpp
++++ b/drivers/iokit/GenericARMPE.cpp
+@@ -316,6 +316,13 @@
+ 	OSData * rear = isp ? OSDynamicCast(OSData, isp->getProperty("camera-rear")) : NULL;
+ 	if (rear && rear->getLength() == sizeof(one) && rear->isEqualTo(&one, sizeof(one)) &&
+ 	    !isp->getProperty("camera-front") && isp->setProperty("camera-front", rear)) {
++		uint32_t both = 0;
++		if (PE_parse_boot_argn("cam_rear", &both, sizeof(both)) && both == 1 &&
++		    isp->getProperty("camera-front") == rear) {
++			printf("camera: cepheus capability camera-front=1 camera-rear=1\n");
++			isp->release();
++			return;
++		}
+ 		/* The new key now retains the original OSData. Keep exactly one facing. */
+ 		if (isp->getProperty("camera-front") == rear) {
+ 			isp->removeProperty("camera-rear");
+--- a/drivers/board/camera.c
++++ b/drivers/board/camera.c
+@@ -160,6 +160,9 @@
+ 	{ "S5KHM2SD", "camera-s5khm2sd.tab", REGS_SMIA, 1, 2, true, 32, 0x800 },
+ 	{ "OV16A1Q", "camera-ov16a1q.tab", REGS_OV16, 3, 0, false, 0x100, 0xf80 },
+ 	{ "S5K4H7", "camera-s5k4h7.tab", REGS_SMIA, 1, 2, false, 32, 0x200 },
++	/* Expose linear Q5 gain to the ISP, convert to Sony codes at the bus. */
++	{ "IMX586", "camera-imx586.tab", REGS_SMIA, 0, 0, false, 32, 2048 },
++	{ "IMX481", "camera-imx481.tab", REGS_SMIA, 0, 0, false, 32, 512 },
+ 	{ "S5K3T1", "camera-s5k3t1.tab", REGS_SMIA, 1, 2, false, 0x20, 0x200 },
+ };
+ /* a sensor as the rest of this file works on it: the board's wiring, its chip's ways, its clocks' registers */
+@@ -168,6 +171,7 @@
+ 	const char *    tab;
+ 	char            bus_name[24];   /* "CCI 1 master 0" */
+ 	unsigned        sda, scl, reset;
++	uint16_t        vdig_gpio;
+ 	uint16_t        vana_gpio;      /* switch downstream of the analog regulator, 0 if absent */
+ 	uint32_t        mclk_cmd, mclk_cbcr;
+ 	unsigned        mclk_pin;
+@@ -216,9 +220,33 @@
+ 		to->scl = wired->scl;
+ 		to->reset = wired->reset;
+ 		to->vana_gpio = wired->vana_gpio;
++		to->vdig_gpio = wired->vdig_gpio;
++		bool primary = !strcmp(chip->name, "IMX586");
++		if (primary || !strcmp(chip->name, "IMX481")) {
++			unsigned pin = primary ? 59 : 94;
++			if (!sm8150() || wired->focus_motor || i != (primary ? 1 : 2) || wired->cci || wired->cci_master != primary ||
++			    wired->sda != (primary ? 19 : 17) || wired->scl != wired->sda + 1 ||
++			    wired->reset != (primary ? 30 : 28) || wired->csiphy != primary ||
++			    wired->mclk != primary || wired->mclk_pin != (primary ? 14 : 13) ||
++			    wired->vana_gpio != (primary ? 0 : pin) || wired->vdig_gpio != (primary ? pin : 0) ||
++			    wired->vana.kind != DARWIN_SUPPLY_RAIL || !wired->vana.rail ||
++			    strcmp(wired->vana.rail, primary ? "smpa5" : "bobc1") || wired->vana.mv != (primary ? 1904 : 3008) ||
++			    wired->vdig.kind != DARWIN_SUPPLY_RAIL || !wired->vdig.rail || strcmp(wired->vdig.rail, "ldoa17") ||
++			    wired->vdig.mv != 2856 || wired->vio.kind != DARWIN_SUPPLY_GPIO || wired->vio.gpio != 132 ||
++			    wired->vio.mv != 1800 || wired->vio.ramp_us != 135 || !board->pins.offsets ||
++			    TLMM_OFFSET(pin) != (primary ? 0xd3b000 : 0x95e000) ||
++			    TLMM_OFFSET(wired->reset) != (primary ? 0x51e000 : 0x51c000) ||
++			    TLMM_OFFSET(wired->sda) != (primary ? 0x913000 : 0x911000) ||
++			    TLMM_OFFSET(wired->scl) != (primary ? 0x914000 : 0x912000) ||
++			    TLMM_OFFSET(wired->mclk_pin) != (primary ? 0x90e000 : 0x90d000) ||
++			    TLMM_OFFSET(132) != 0xd84000 || TLMM_SIZE < 0xd84008) {
++				say("camera: disabled: unexpected %s wiring or voltages\n", chip->name);
++				return false;
++			}
++		}
+ 		if (!strcmp(chip->name, "S5K3T1") && (!sm8150() || wired->cci != 1 || wired->cci_master != 1 ||
+ 		    wired->sda != 33 || wired->scl != 34 || wired->reset != 54 || wired->mclk != 2 || wired->mclk_pin != 15 ||
+-		    wired->csiphy != 2 || wired->vana_gpio != 118 || wired->vana.kind != DARWIN_SUPPLY_RAIL ||
++		    wired->csiphy != 2 || wired->vana_gpio != 118 || wired->vdig_gpio || wired->vana.kind != DARWIN_SUPPLY_RAIL ||
+ 		    !wired->vana.rail || strcmp(wired->vana.rail, "bobc1") || wired->vana.mv != 3008 ||
+ 		    wired->vdig.kind != DARWIN_SUPPLY_RAIL || !wired->vdig.rail || strcmp(wired->vdig.rail, "ldoa17") ||
+ 		    wired->vdig.mv != 3000 || wired->vio.kind != DARWIN_SUPPLY_GPIO || wired->vio.gpio != 132 ||
+@@ -3503,8 +3531,34 @@
+ /*
+  * CSIPHY v1.1 (an SM8150: qcom,csiphy-v1.1), Android's cam_csiphy_1_1_hwreg.h as the vayu camera's driver has it: the
+  * reset, the common registers with the lanes to enable, the clock lane's and every data lane's settings (the settle
+- * count in each lane position's 0x08), then the interrupt masks. D-PHY only here.
++ * count in each lane position's 0x08), then the interrupt masks.
+  */
++/* MiCode cepheus 192eca8550f9, cam_csiphy_1_1_hwreg.h, three-phase mode.
++ * Two register banks per trio, plus the shared latch at 0x800. */
++static void
++cepheus_trios(unsigned settle)
++{
++	static const struct { uint16_t offset; uint8_t value; } cfg[] = {
++		{ 0x144, 0xb6 }, { 0x15c, 0x40 }, { 0x990, 0x00 }, { 0x994, 0x00 }, { 0x998, 0x00 },
++		{ 0x990, 0x48 }, { 0x994, 0x0f }, { 0x998, 0x0a }, { 0x98c, 0x50 }, { 0x98c, 0x5f },
++		{ 0x168, 0x8e }, { 0x16c, 0x59 }, { 0x104, 0x06 }, { 0x10c, 0x12 }, { 0x108, 0x00 },
++		{ 0x114, 0x20 }, { 0x150, 0x00 }, { 0x188, 0x00 }, { 0x18c, 0x7f }, { 0x190, 0x7f },
++		{ 0x118, 0x3e }, { 0x11c, 0x41 }, { 0x120, 0x41 }, { 0x124, 0x7f }, { 0x128, 0x00 },
++		{ 0x12c, 0x00 }, { 0x144, 0x32 }, { 0x160, 0x02 }, { 0x1cc, 0x41 }, { 0x164, 0x00 },
++		{ 0x1dc, 0x50 }, { 0x9b0, 0x40 }, { 0x15c, 0x40 }, { 0x9b0, 0x40 }, { 0x980, 0x00 },
++		{ 0x9b0, 0x24 }, { 0x15c, 0x40 }, { 0x984, 0x00 }, { 0x988, 0x04 }, { 0x9ac, 0x55 },
++		{ 0x1dc, 0xa0 }, { 0x164, 0x2b }, { 0x800, 0x02 },
++	};
++	for (unsigned t = 0; t < 3; t++) {
++		for (unsigned i = 0; i < sizeof(cfg) / sizeof(cfg[0]); i++) {
++			unsigned off = cfg[i].offset;
++			unsigned value = off == 0x10c ? settle & 255 : off == 0x108 ? settle >> 8 : cfg[i].value;
++			if (off != 0x800) off += t * (off >= 0x980 ? 0x100 : 0x200);
++			wr(csiphy + off, value);
++		}
++	}
++}
++
+ static bool
+ csiphy_up_1_1(unsigned lanes, bool cphy, uint32_t lane_assign, unsigned settle)
+ {
+@@ -3525,8 +3579,8 @@
+ 	static const uint8_t irq_masks[11] = { 0xff, 0xff, 0xfb, 0xff, 0x7f, 0xff, 0xff, 0xef, 0xff, 0xff, 0xff };
+ 	uint32_t lane_enable = 0;
+ 
+-	if (cphy) {
+-		give_up("a C-PHY on an SM8150's CSIPHY (v1.1): not written here");
++	if (cphy && (strcmp(hw->chip, "IMX586") || lanes != 3 || lane_assign != 0x210 || settle > 255)) {
++		give_up("unexpected cepheus C-PHY configuration");
+ 		return false;
+ 	}
+ 	for (unsigned l = 0; l < lanes; l++, lane_assign >>= 4) {
+@@ -3536,20 +3590,23 @@
+ 			give_up("a lane assignment not known here");
+ 			return false;
+ 		}
+-		lane_enable |= 1u << (2 * n) | 0x80u;
++		lane_enable |= cphy ? 1u << (2 * n + 1) : 1u << (2 * n) | 0x80u;
+ 	}
+ 	for (unsigned i = 0; i < sizeof(reset) / sizeof(reset[0]); i++) {
+ 		wr(csiphy + reset[i].offset, reset[i].value);
+-		spin_us(reset[i].delay_us);
++		spin_us(reset[i].delay_us * (cphy ? 1000 : 1));
+ 	}
+ 	csiphy_running = true;
+ 	wr(csiphy + 0x814, lane_enable);
+ 	wr(csiphy + 0x818, 0x01);
+ 	wr(csiphy + 0x81c, 0x02);
+ 	wr(csiphy + 0x800, 0x01);
+-	spin_us(1);
++	spin_us(cphy ? 1000 : 1);
+ 	wr(csiphy + 0x800, 0x00);
+-	for (unsigned l = 0; l < 5; l++) {
++	if (cphy) {
++		cepheus_trios(settle);
++	}
++	for (unsigned l = 0; !cphy && l < 5; l++) {
+ 		const unsigned count = l == 1 ? sizeof(clock_lane) / sizeof(clock_lane[0]) : sizeof(data_lane) / sizeof(data_lane[0]);
+ 
+ 		if ((lane_enable & bit[l]) == 0) {
+@@ -3565,8 +3622,8 @@
+ 	for (unsigned i = 0; i < 11; i++) {
+ 		wr(csiphy + 0x82c + 4 * i, irq_masks[i]);
+ 	}
+-	say("camera: CSIPHY %u (v1.1) configured: %u lane(s), D-PHY (lanes enabled %#x), settle count %u\n", hw->csiphy, lanes,
+-	    lane_enable, settle);
++	say("camera: CSIPHY %u (v1.1) configured: %u %s (lanes enabled %#x), settle count %u\n", hw->csiphy, lanes,
++	    cphy ? "trio(s), C-PHY" : "lane(s), D-PHY", lane_enable, settle);
+ 	return true;
+ }
+ 
+@@ -4262,7 +4319,7 @@
+ #define PLACE_SPARE             (256u << 10)    /* room after each frame: some come longer than the mode's lines */
+ #define IDLE_MS                 1000
+ #define FRAME_TIMEOUT_MS        1500
+-#define EXPOSURE_MARGIN         40
++#define EXPOSURE_MARGIN         (!strcmp(hw->chip, "IMX586") ? 48u : !strcmp(hw->chip, "IMX481") ? 18u : 40u)
+ #define GAIN_UNITY              (hw->gain_unity)
+ #define GAIN_MAX                (hw->gain_max)
+ #define FRAME_LINES_MAX         0xfff0
+@@ -4407,6 +4464,12 @@
+ 
+ 	switch (hw->regs) {
+ 	case REGS_SMIA:
++		/* Both Semco Sony modules use floor(1024 - 1024 / analog_gain).
++		 * Keep the original gain units in darwin_now and frame metadata. */
++		if (!strcmp(hw->chip, "IMX586") || !strcmp(hw->chip, "IMX481")) {
++			if (gain < GAIN_UNITY || gain > GAIN_MAX) return false;
++			gain = 1024u * (gain - GAIN_UNITY) / gain;
++		}
+ 		ok = sensor_table("holdon") && sensor_write(0x0340, (uint16_t)frame_lines, true) && sensor_write(0x0202, (uint16_t)lines, true) &&
+ 		    sensor_write(0x0204, (uint16_t)gain, true) && sensor_table("holdoff");
+ 		break;
+@@ -5502,7 +5565,11 @@
+ 	if (level == 5) {
+ 		camdev_make();
+ 	}
+-	select_sensor(level == 5 ? darwin_board()->cameras.darwin_sensor : darwin_board()->cameras.test_sensor);
++	/* Front-only kits and Face ID keep the original default unless the
++	 * selected RAM profile explicitly provides both rear tables. */
++	uint32_t rear = 0;
++	bool multi = level == 5 && PE_parse_boot_argn("cam_rear", &rear, sizeof(rear)) && rear == 1;
++	select_sensor(level == 5 && (!sm8150() || multi) ? darwin_board()->cameras.darwin_sensor : darwin_board()->cameras.test_sensor);
+ 	if (PE_parse_boot_arg_str("cam_sensor", which, sizeof(which))) {
+ 		for (unsigned i = 0; i < sensor_count; i++) {
+ 			if (strncmp(which, sensors[i].name, strlen(which)) == 0 && (sensors[i].name[strlen(which)] == ' ' ||

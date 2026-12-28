@@ -1,0 +1,784 @@
+--- a/drivers/board/camera.c
++++ b/drivers/board/camera.c
+@@ -167,6 +167,7 @@
+ 	const char *    tab;
+ 	char            bus_name[24];   /* "CCI 1 master 0" */
+ 	unsigned        sda, scl, reset;
++	uint16_t        vana_gpio;      /* switch downstream of the analog regulator, 0 if absent */
+ 	uint32_t        mclk_cmd, mclk_cbcr;
+ 	unsigned        mclk_pin;
+ 	struct darwin_camera_supply vana, vdig, vio;
+@@ -213,6 +214,18 @@
+ 		to->sda = wired->sda;
+ 		to->scl = wired->scl;
+ 		to->reset = wired->reset;
++		to->vana_gpio = wired->vana_gpio;
++		if (!strcmp(chip->name, "S5K3T1") && (!sm8150() || wired->cci != 1 || wired->cci_master != 1 ||
++		    wired->sda != 33 || wired->scl != 34 || wired->reset != 54 || wired->mclk != 2 || wired->mclk_pin != 15 ||
++		    wired->csiphy != 2 || wired->vana_gpio != 118 || wired->vana.kind != DARWIN_SUPPLY_RAIL ||
++		    !wired->vana.rail || strcmp(wired->vana.rail, "bobc1") || wired->vana.mv != 3008 ||
++		    wired->vdig.kind != DARWIN_SUPPLY_RAIL || !wired->vdig.rail || strcmp(wired->vdig.rail, "ldoa17") ||
++		    wired->vdig.mv != 3000 || wired->vio.kind != DARWIN_SUPPLY_GPIO || wired->vio.gpio != 132 ||
++		    wired->vio.mv != 1800 || wired->vio.ramp_us != 135 || !board->pins.offsets ||
++		    TLMM_OFFSET(118) != 0xd76000 || TLMM_OFFSET(132) != 0xd84000 || TLMM_SIZE < 0xd84008)) {
++			say("camera: disabled: unexpected S5K3T1 wiring or voltages\n");
++			return false;
++		}
+ 		to->mclk_pin = wired->mclk_pin;
+ 		to->mclk_cmd = board->camera.mclk_rcg[wired->mclk];
+ 		to->mclk_cbcr = board->camera.mclk_branch[wired->mclk];
+@@ -234,6 +247,12 @@
+ }
+ static unsigned hw_index;
+ 
++static bool
++cepheus_front(void)
++{
++	return sm8150() && hw->chip && !strcmp(hw->chip, "S5K3T1");
++}
++
+ static void
+ show_pin(unsigned pin, const char *what)
+ {
+@@ -260,8 +279,12 @@
+ static void
+ reset_pin(bool high)
+ {
++	uint32_t cfg = CFG_OUTPUT | CFG_DRIVE_MA(2);
++	if (cepheus_front()) {
++		cfg |= (found_reset_cfg & ~CFG_GPIO_MASK) | sm8150_gpio_ownership(found_reset_cfg);
++	}
+ 	wr(GPIO_IO(hw->reset), high ? 2 : 0);
+-	wr(GPIO_CFG(hw->reset), CFG_OUTPUT | CFG_DRIVE_MA(2));         /* GPIO, no pull, 2 mA: Android's cam_sensor_active_* */
++	wr(GPIO_CFG(hw->reset), cfg);
+ }
+ 
+ /* ---- I2C by hand (as in board/haptic.c) ---------------------------------------------------------- */
+@@ -408,6 +431,55 @@
+ 		}
+ 	}
+ 	return problem;
++}
++
++/* Observe the regulator itself. SM8150 VRM voltage and mode READs can
++ * block an ACTIVE TCS indefinitely. Never issue them or map a PMIC write
++ * channel. PM8150 L17A, PM8150L BOB CONFIG and L3C are on SID 1/5. */
++enum { PPID_L17A = 0x150, PPID_BOB = 0x5a0, PPID_L3C = 0x542 };
++
++static bool
++cepheus_regulated(uint16_t ppid, bool report)
++{
++	const char *name = ppid == PPID_L17A ? "L17A" : ppid == PPID_BOB ? "BOB" : "L3C";
++	int channel = darwin_spmi_find(&arb, ppid, NULL);
++	vm_offset_t observer = channel < 0 ? 0 : darwin_spmi_observer(&arb, (unsigned)channel);
++	uint8_t type[2] = { 0 }, ctl[8], status;
++	const char *error = "no observer";
++
++	for (unsigned i = 0; observer && i < 3; i++) {
++		lock();
++		error = darwin_spmi_read(observer, 4, type, sizeof(type));
++		/* Restrict each PPID to its PMIC5 type/subtype observed on cepheus. */
++		if (!error && (ppid == PPID_BOB ? type[0] != 0x29 || type[1] != 0x05 :
++		    type[0] != 4 || type[1] != (ppid == PPID_L17A ? 0x7d : 0x6b))) {
++			error = "unexpected peripheral";
++		}
++		if (!error) {
++			error = darwin_spmi_read(observer, 8, &status, 1);
++		}
++		if (!error) {
++			error = darwin_spmi_read(observer, 0x40, ctl, sizeof(ctl));
++		}
++		unlock();
++		if (!error || strcmp(error, SPMI_SAYS_DROPPED)) {
++			break;
++		}
++	}
++	if (error) {
++		say("camera: PMIC %s PPID %#x unavailable (%s, type %#x/%#x)\n", name, ppid, error, type[0], type[1]);
++		return false;
++	}
++	unsigned mv = ctl[0] | ctl[1] << 8;
++	bool voltage_ok = ppid == PPID_BOB ? mv >= hw->vana.mv && mv <= 4000 :
++	    mv == (ppid == PPID_L17A ? hw->vdig.mv : 1200);
++	bool mode_ok = ppid == PPID_BOB ? ctl[5] == 4 || ctl[5] == 6 || ctl[5] == 7 : ctl[5] == 7;
++	bool ready = voltage_ok && mode_ok && (status & ctl[6] & 0x80) && !(status & 0x20);
++	if (report || !ready) {
++		say("camera: PMIC %s PPID %#x type %#x/%#x set %u mV mode %#x enable %#x status %#x (%s)\n",
++		    name, ppid, type[0], type[1], mv, ctl[5], ctl[6], status, ready ? "ready, retained" : "unavailable");
++	}
++	return ready;
+ }
+ 
+ /* One of GPIO 3's five registers above written and read back (when `force', also after something went wrong). */
+@@ -968,7 +1040,15 @@
+ 		give_up("a clock that does not come on");
+ 		return false;
+ 	}
+-	wr(GPIO_CFG(hw->mclk_pin), CFG_FUNCTION(1) | CFG_DRIVE_MA(4));    /* cam_mclk, no pull, 4 mA: cam_macro_mclk_active, cam_wide_mclk_active */
++	uint32_t pin_cfg = CFG_FUNCTION(1) | CFG_DRIVE_MA(4);
++	if (cepheus_front()) {
++		pin_cfg |= (found_mclk_cfg & ~CFG_GPIO_MASK) | sm8150_gpio_ownership(found_mclk_cfg);
++	}
++	wr(GPIO_CFG(hw->mclk_pin), pin_cfg);
++	if (cepheus_front() && rd(GPIO_CFG(hw->mclk_pin)) != pin_cfg) {
++		give_up("the MCLK pin did not switch");
++		return false;
++	}
+ 	say("camera: MCLK on at %u.%u MHz (RCG cfg %#x, branch %#x)\n", khz / 1000, khz % 1000 / 100, rd(camcc + MCLK_CFG_RCGR),
+ 	    rd(camcc + MCLK_CBCR));
+ 	return true;
+@@ -1117,11 +1197,70 @@
+ }
+ 
+ static bool rail_vote(const char *name, bool on);         /* (below: after RPMh's sequencer, which it writes through) */
++
++/* Seen by DRV2, before and during the camera's use of a resource. */
++struct cepheus_vote {
++	const char *name;
++	unsigned count;
++	uint32_t address[3], saved[3], target[3];
++	bool pending;
++};
++static struct cepheus_vote titan_levels;
++
++/* Both the downstream analog switch and the fixed VIO regulator are
++ * active-high. Save the output latch separately from the input level. */
++static bool
++cepheus_switch(unsigned which, unsigned pin, bool on)
++{
++	if (on) {
++		uint32_t cfg = rd(GPIO_CFG(pin)), io = rd(GPIO_IO(pin));
++		if (supply_gpio_switched[which] || (cfg & CFG_FUNCTION(15)) ||
++		    (io & IO_PAD) || ((cfg & CFG_OUTPUT) && (io & IO_LATCH))) {
++			say("camera: GPIO%u already active, left alone\n", pin);
++			return false;
++		}
++		found_supply_cfg[which] = cfg;
++		found_supply_io[which] = io;
++		supply_gpio_switched[which] = true;
++		cfg = (cfg & ~CFG_GPIO_MASK) | sm8150_gpio_ownership(cfg) | CFG_OUTPUT | CFG_DRIVE_MA(2);
++		wr(GPIO_IO(pin), IO_LATCH);
++		wr(GPIO_CFG(pin), cfg);
++		spin_us(which == 2 ? hw->vio.ramp_us : 10);
++		if (rd(GPIO_CFG(pin)) != cfg || (rd(GPIO_IO(pin)) & (IO_LATCH | IO_PAD)) != (IO_LATCH | IO_PAD)) {
++			say("camera: GPIO%u failed to rise, cfg %#x io %#x\n", pin, rd(GPIO_CFG(pin)), rd(GPIO_IO(pin)));
++			return false;
++		}
++		say("camera: GPIO%u %s high\n", pin, which == 2 ? "VIO" : "CAM_VANA2");
++	} else if (supply_gpio_switched[which]) {
++		wr(GPIO_IO(pin), 0);
++		spin_us(10);
++		/* If originally input, release the pin before restoring a latent high. */
++		wr(GPIO_CFG(pin), found_supply_cfg[which]);
++		wr(GPIO_IO(pin), found_supply_io[which] & IO_LATCH);
++		if (rd(GPIO_CFG(pin)) != found_supply_cfg[which] ||
++		    ((rd(GPIO_IO(pin)) ^ found_supply_io[which]) & IO_LATCH)) {
++			say("camera: GPIO%u restore failed\n", pin);
++			return false;
++		}
++		supply_gpio_switched[which] = false;
++		say("camera: GPIO%u restored\n", pin);
++	}
++	return true;
++}
+ 
+ /* A GPIO-switched supply (the wide sensor's VANA, the ultra-wide's VDIG): the pin a high output (GPIO, no pull, 2 mA: cam_sensor_active_*). */
+ static bool
+ supply_on(const struct darwin_camera_supply *s)
+ {
++	if (cepheus_front()) {
++		if (s == &hw->vana) {
++			return cepheus_regulated(PPID_BOB, true) && cepheus_switch(0, hw->vana_gpio, true);
++		}
++		if (s == &hw->vio) {
++			return cepheus_switch(2, s->gpio, true);
++		}
++		return s == &hw->vdig && cepheus_regulated(PPID_L17A, true);
++	}
+ 	if (s->kind == DARWIN_SUPPLY_LDO) {
+ 		return ldo_on(s->ldo, s->mv);
+ 	}
+@@ -1155,6 +1294,14 @@
+ static void
+ supply_off(const struct darwin_camera_supply *s)
+ {
++	if (cepheus_front()) {
++		bool ok = s == &hw->vana ? cepheus_switch(0, hw->vana_gpio, false) :
++		    s == &hw->vio ? cepheus_switch(2, s->gpio, false) : true;
++		if (!ok) {
++			give_up("a sensor supply failed to restore");
++		}
++		return;
++	}
+ 	if (s->kind == DARWIN_SUPPLY_LDO) {
+ 		ldo_off(s->ldo);
+ 	} else if (s->kind == DARWIN_SUPPLY_RAIL) {
+@@ -1189,8 +1336,19 @@
+ 
+ 	switch (e->address) {
+ 	case 8:
++		if (cepheus_front() && !up && !reset_driven) {
++			break;
++		}
+ 		reset_driven = true;
+ 		reset_pin(e->data != 0);
++		if (cepheus_front()) {
++			spin_us(10);
++			if ((rd(GPIO_CFG(hw->reset)) & CFG_GPIO_MASK) != CFG_OUTPUT ||
++			    (rd(GPIO_IO(hw->reset)) & (IO_PAD | IO_LATCH)) != (e->data ? (IO_PAD | IO_LATCH) : 0)) {
++				give_up("the reset pin did not switch");
++				return false;
++			}
++		}
+ 		break;
+ 	case 0:
+ 		if (e->data != 0 && e->data != 19200 && e->data != 24000) {
+@@ -1293,11 +1451,20 @@
+ 		pgpio_changed = false;
+ 	}
+ 	if (reset_driven && pins_found) {
+-		wr(GPIO_IO(hw->reset), found_reset_io & 2);
+-		wr(GPIO_CFG(hw->reset), found_reset_cfg);
++		if (cepheus_front()) {
++			wr(GPIO_CFG(hw->reset), found_reset_cfg);
++			wr(GPIO_IO(hw->reset), found_reset_io & IO_LATCH);
++		} else {
++			wr(GPIO_IO(hw->reset), found_reset_io & 2);
++			wr(GPIO_CFG(hw->reset), found_reset_cfg);
++		}
+ 		reset_driven = false;
+ 	}
+ 	powered = false;
++	if (cepheus_front() && (supply_gpio_switched[0] || supply_gpio_switched[2])) {
++		say("camera: supply restore incomplete\n");
++		return;
++	}
+ 	if (pm8008_retries != 0) {
+ 		say("camera: powered down (the PM8008i needed %llu more goes on its I2C)\n", pm8008_retries);
+ 	} else {
+@@ -1361,6 +1528,46 @@
+ 	return true;
+ }
+ 
++/* Accept only the vendor module's S5K3T1 supply order and ID transfer.
++ * A pin or table mismatch must fail before enabling even the first rail. */
++static bool
++cepheus_preflight(const struct ctab_entry *up, unsigned n)
++{
++#define POWER_STEP(k, v, us) { .address = (k), .data = (v), .delay_us = (us) }
++	static const struct ctab_entry power_on[] = {
++		POWER_STEP(1, 1, 0), POWER_STEP(3, 1, 0), POWER_STEP(2, 1, 0),
++		POWER_STEP(8, 1, 1000), POWER_STEP(0, 19200, 2000)
++	};
++	static const struct ctab_entry power_off[] = {
++		POWER_STEP(6, 0, 1000), POWER_STEP(0, 0, 1000), POWER_STEP(8, 0, 0),
++		POWER_STEP(2, 0, 0), POWER_STEP(3, 0, 0), POWER_STEP(1, 0, 0)
++	};
++#undef POWER_STEP
++	uint32_t count = 0;
++	const struct ctab_entry *down = ctab_block(ctab_power, 2, "pwrdn", &count);
++	const unsigned pins[] = { hw->mclk_pin, hw->sda, hw->scl, hw->reset, hw->vana_gpio, hw->vio.gpio };
++
++	if (broken || leaving || !pins_found || powered ||
++	    ctab->slave != 0x5a || ctab->address_bytes != 2 || ctab->data_bytes != 2 || ctab->id_address ||
++	    ctab->id != 0x3141 || ctab->id_mask != 0xffffffff || ctab->lane_assign != 0x3210 ||
++	    n != sizeof(power_on) / sizeof(*up) || memcmp(up, power_on, sizeof(power_on)) ||
++	    !down || count != sizeof(power_off) / sizeof(*down) || memcmp(down, power_off, sizeof(power_off))) {
++		return false;
++	}
++	for (unsigned i = 0; i < sizeof(pins) / sizeof(pins[0]); i++) {
++		unsigned pin = pins[i];
++		uint32_t cfg = rd(GPIO_CFG(pin)), io = rd(GPIO_IO(pin));
++		if ((cfg & CFG_FUNCTION(15)) || ((cfg & CFG_OUTPUT) && (io & IO_LATCH)) ||
++		    ((pin == hw->sda || pin == hw->scl) ? (cfg & (CFG_EGPIO_PRESENT | CFG_OUTPUT)) : (io & IO_PAD))) {
++			say("camera: GPIO%u in use cfg %#x io %#x\n", pin, cfg, io);
++			return false;
++		}
++	}
++	find_pins();
++	return cepheus_regulated(PPID_L17A, true) && cepheus_regulated(PPID_BOB, true) &&
++	    (level < 4 || cepheus_regulated(PPID_L3C, true));
++}
++
+ /* The module file's power-up, step by step. */
+ static bool
+ power_up(void)
+@@ -1372,12 +1579,19 @@
+ 		give_up("no power sequence");
+ 		return false;
+ 	}
++	if (cepheus_front() && !cepheus_preflight(e, count)) {
++		give_up("S5K3T1 preflight failed");
++		return false;
++	}
+ 	powered = true;
+ 	if (!sm8150() && !pm8008_up()) {
+ 		return false;
+ 	}
+ 	for (uint32_t i = 0; i < count; i++) {
+ 		if (!power_step(&e[i], true)) {
++			if (cepheus_front()) {
++				give_up("S5K3T1 power sequence failed");
++			}
+ 			return false;
+ 		}
+ 	}
+@@ -1439,6 +1653,9 @@
+ static bool
+ healthy(void)
+ {
++	if (cepheus_front()) {
++		return powered && cepheus_regulated(PPID_L17A, false) && cepheus_regulated(PPID_BOB, false);
++	}
+ 	for (unsigned n = 1; n <= PM8008_LDOS; n++) {
+ 		uint8_t status = 0;
+ 		bool read = false;
+@@ -1642,6 +1859,15 @@
+ 	}
+ 	show_rail("cx.lvl", &cx);
+ 	show_rail("mx.lvl", &mx);
++	if (cepheus_front()) {
++		const char *names[] = { "bobc1", "ldoa17", "ldoc3" };
++		for (unsigned n = 0; n < 3; n++) {
++			const struct cmd_db_entry *entry = darwin_cmd_db_find(cmd_db, cmd_db_bytes, names[n], CMD_DB_VRM, NULL);
++			say("camera: VRM %s address %#x\n", names[n], entry ? entry->address : 0);
++		}
++		say("camera: DRV2 IRQ enable %#x TCS1 status %#x control %#x enabled %#x\n", rd(rsc + RSC_TCS_BASE),
++		    rd(rsc + RSC_TCS(1) + TCS_STATUS), rd(rsc + RSC_TCS(1) + TCS_CONTROL), rd(rsc + RSC_TCS(1) + TCS_ENABLED));
++	}
+ 	show_smmu();
+ 	show_plls();
+ }
+@@ -1764,29 +1990,52 @@
+ 	RPMH_DONE,              /* RPMh has said done */
+ };
+ 
+-/* Up to three writes to RPMh's resources through the camera's TCS, waited for. */
++/* Up to three writes, or one ACTIVE read of this DRV's vote. A read
++ * reuses TCS1 as in arc-read-rx2.h with RESP_REQ and no WRITE bit. */
+ static enum rpmh_sent
+-rpmh_write_locked(unsigned n, const uint32_t *addresses, const uint32_t *values)
++rpmh_transfer_locked(unsigned n, const uint32_t *addresses, const uint32_t *values, uint32_t *response)
+ {
+ 	vm_offset_t tcs = rsc + RSC_TCS(CAMERA_TCS);
+ 	uint32_t done = 0, all = (1u << n) - 1;
+ 	bool shared = sm8150();
+ 
++	if (response && (!shared || n != 1 || !rsc || (addresses[0] & 0xffff000f) != 0x30000 ||
++	    !(rd(rsc + RSC_TCS_BASE) & (1u << CAMERA_TCS)))) {
++		say("camera: DRV2/TCS1 ACTIVE read unavailable\n");
++		return RPMH_NOT_SENT;
++	}
+ 	if (rd(tcs + TCS_STATUS) == 0 || (shared && (rd(tcs + TCS_ENABLED) || rd(tcs + TCS_CONTROL) ||
+ 	    (rd(rsc + RSC_IRQ_STATUS) & (1u << CAMERA_TCS))))) {
+ 		say("camera: TCS %u of the sequencer is busy (control %#x): nothing sent\n", CAMERA_TCS, rd(tcs + TCS_CONTROL));
+ 		return RPMH_NOT_SENT;
+ 	}
+ 	uint32_t saved_wait = shared ? rd(tcs + TCS_WAIT_FOR_DONE) : 0;
++	uint32_t saved_id = response ? rd(tcs + TCS_COMMAND(0)) : 0;
++	uint32_t saved_addr = response ? rd(tcs + TCS_COMMAND(0) + 4) : 0;
+ 	wr(rsc + RSC_IRQ_CLEAR, 1u << CAMERA_TCS);
+ 	for (unsigned r = 0; r < n; r++) {
+-		wr(tcs + TCS_COMMAND(r), MSGID_WRITE_WAITED);
++		wr(tcs + TCS_COMMAND(r), response ? 0x108 : MSGID_WRITE_WAITED);
+ 		wr(tcs + TCS_COMMAND(r) + 4, addresses[r]);
+-		wr(tcs + TCS_COMMAND(r) + 8, values[r]);
++		if (!response) {
++			wr(tcs + TCS_COMMAND(r) + 8, values[r]);
++		}
+ 	}
+ 	wr(tcs + TCS_WAIT_FOR_DONE, all);
+ 	wr(tcs + TCS_ENABLED, all);
+ 	darwin_barrier();
++	enum rpmh_sent result = RPMH_NOT_SENT;
++	if (shared) {
++		if (rd(tcs + TCS_WAIT_FOR_DONE) != all || rd(tcs + TCS_ENABLED) != all) {
++			goto cleanup;
++		}
++		for (unsigned r = 0; r < n; r++) {
++			vm_offset_t cmd = tcs + TCS_COMMAND(r);
++			if (rd(cmd) != (response ? 0x108 : MSGID_WRITE_WAITED) || rd(cmd + 4) != addresses[r] ||
++			    (!response && rd(cmd + 8) != values[r])) {
++				goto cleanup;
++			}
++		}
++	}
+ 	wr(tcs + TCS_CONTROL, rd(tcs + TCS_CONTROL) & ~TCS_TRIGGER);
+ 	wr(tcs + TCS_CONTROL, rd(tcs + TCS_CONTROL) | TCS_ACTIVE_MODE);
+ 	wr(tcs + TCS_CONTROL, rd(tcs + TCS_CONTROL) | TCS_TRIGGER);
+@@ -1801,21 +2050,41 @@
+ 		 * completion bit is not an acknowledgement of this write. */
+ 		bool irq = (rd(rsc + RSC_IRQ_STATUS) & (1u << CAMERA_TCS)) != 0;
+ 		done = shared ? irq && rd(tcs + TCS_STATUS) != 0 : irq || completed == n;
++		if (response && done) {
++			done = (rd(tcs + TCS_COMMAND(0) + 12) & 0x10100) == 0x10100;
++		}
+ 		if (!done) {
+ 			spin_us(50);
+ 		}
+ 	}
+-	say("camera: RPMh's TCS %u: interrupt status %#x (enabled %#x), the commands' status %#x %#x %#x\n", CAMERA_TCS,
+-	    rd(rsc + RSC_IRQ_STATUS), rd(rsc + RSC_TCS_BASE), rd(tcs + TCS_COMMAND(0) + 12), n > 1 ? rd(tcs + TCS_COMMAND(1) + 12) : 0,
+-	    n > 2 ? rd(tcs + TCS_COMMAND(2) + 12) : 0);
++	result = done ? RPMH_DONE : RPMH_NO_ANSWER;
++	if (response && done) {
++		*response = rd(tcs + TCS_COMMAND(0) + 16);
++	} else {
++		say("camera: RPMh TCS%u address %#x IRQ %#x (enabled %#x) status %#x %#x %#x\n", CAMERA_TCS,
++		    addresses[0], rd(rsc + RSC_IRQ_STATUS), rd(rsc + RSC_TCS_BASE), rd(tcs + TCS_COMMAND(0) + 12),
++		    n > 1 ? rd(tcs + TCS_COMMAND(1) + 12) : 0, n > 2 ? rd(tcs + TCS_COMMAND(2) + 12) : 0);
++	}
++cleanup:
++	if (shared) {
++		wr(tcs + TCS_CONTROL, rd(tcs + TCS_CONTROL) & ~TCS_TRIGGER);
++	}
+ 	wr(rsc + RSC_IRQ_CLEAR, 1u << CAMERA_TCS);
+ 	wr(tcs + TCS_CONTROL, rd(tcs + TCS_CONTROL) & ~(TCS_TRIGGER | TCS_ACTIVE_MODE));
+ 	wr(tcs + TCS_ENABLED, 0);
+ 	if (shared) {
+ 		wr(tcs + TCS_WAIT_FOR_DONE, saved_wait);
++		if (response) {
++			wr(tcs + TCS_COMMAND(0), saved_id);
++			wr(tcs + TCS_COMMAND(0) + 4, saved_addr);
++		}
+ 		darwin_barrier();
++		if (result == RPMH_DONE && (rd(tcs + TCS_ENABLED) || rd(tcs + TCS_CONTROL) ||
++		    rd(tcs + TCS_WAIT_FOR_DONE) != saved_wait || (rd(rsc + RSC_IRQ_STATUS) & (1u << CAMERA_TCS)))) {
++			result = RPMH_NO_ANSWER;
++		}
+ 	}
+-	return done != 0 ? RPMH_DONE : RPMH_NO_ANSWER;
++	return result;
+ }
+ 
+ /* RX2 reads the ARC floors through the same DRV2/TCS1. Its caller holds
+@@ -1828,11 +2097,68 @@
+ 	if (take_lock) {
+ 		darwin_rpmh_lock();
+ 	}
+-	enum rpmh_sent sent = rpmh_write_locked(n, addresses, values);
++	enum rpmh_sent sent = rpmh_transfer_locked(n, addresses, values, NULL);
+ 	if (take_lock) {
+ 		darwin_rpmh_unlock();
+ 	}
+ 	return sent;
++}
++
++/* Preserve the APPS vote, which may differ from the aggregate observed
++ * at the PMIC. All reads and writes in a change run under one RPMh lock. */
++static bool
++cepheus_read_locked(const struct cepheus_vote *vote, uint32_t *values)
++{
++	for (unsigned i = 0; i < vote->count; i++) {
++		if (rpmh_transfer_locked(1, &vote->address[i], NULL, &values[i]) != RPMH_DONE) {
++			say("camera: could not read DRV2 %s at %#x\n", vote->name, vote->address[i]);
++			return false;
++		}
++	}
++	return true;
++}
++
++static bool
++cepheus_change_locked(struct cepheus_vote *vote, bool on)
++{
++	uint32_t addr[3], data[3], now[3];
++	const uint32_t *wanted = on ? vote->target : vote->saved;
++	unsigned changes = 0;
++
++	if (!on && !cepheus_read_locked(vote, now)) {
++		return false;
++	}
++	for (unsigned n = 0; n < vote->count; n++) {
++		/* MX before MMCX when raising, the reverse on the way down. */
++		unsigned i = on ? n : vote->count - n - 1;
++		if (!on && now[i] != vote->saved[i] && now[i] != vote->target[i]) {
++			say("camera: DRV2 %s at %#x changed externally to %u, left alone\n", vote->name, vote->address[i], now[i]);
++			return false;
++		}
++		if ((on ? vote->saved[i] : now[i]) != wanted[i]) {
++			addr[changes] = vote->address[i];
++			data[changes++] = wanted[i];
++		}
++	}
++	if (changes) {
++		enum rpmh_sent sent = rpmh_transfer_locked(changes, addr, data, NULL);
++		if (sent == RPMH_NOT_SENT) {
++			return false;
++		}
++		vote->pending = true;
++		if (sent != RPMH_DONE || !cepheus_read_locked(vote, now)) {
++			return false;
++		}
++		for (unsigned i = 0; i < vote->count; i++) {
++			if (now[i] != wanted[i]) {
++				say("camera: DRV2 %s at %#x requested %u reads %u\n", vote->name, vote->address[i], wanted[i], now[i]);
++				return false;
++			}
++		}
++	}
++	vote->pending = on && changes != 0;
++	say("camera: DRV2 %s %s (%u changed)\n", vote->name, on ? "verified" : "restored", changes);
++	return true;
+ }
+ 
+ /*
+@@ -1922,6 +2248,72 @@
+ 	return done;
+ }
+ 
++/* For CAMCC, the stock vdd_mm supply is mmcx.lvl. Hold MX before
++ * raising it. With an RX2 lease, CX/MX remain exclusively its owner's. */
++static bool
++cepheus_titan_levels(bool on, bool leased)
++{
++	static const char *const names[] = { "mx.lvl", "cx.lvl", "mmcx.lvl" };
++	static const uint16_t minimum[] = { MX_LEVEL, CX_LEVEL, 128 };
++	struct cepheus_vote *v = &titan_levels;
++	unsigned first = leased ? 2 : 0, counts[3] = { 0 };
++	bool ok = false;
++
++	if (!on && !v->pending) {
++		return true;
++	}
++	if (on) {
++		if (!rsc || v->pending) {
++			return false;
++		}
++		*v = (struct cepheus_vote){ .name = "CAMCC", .count = 3 - first };
++		for (unsigned i = 0; i < v->count; i++) {
++			uint16_t levels[16];
++			const char *name = names[first + i];
++			const struct cmd_db_entry *entry = darwin_cmd_db_find(cmd_db, cmd_db_bytes, name, CMD_DB_ARC, NULL);
++			v->address[i] = rpmh_resource(name, levels, 16, &counts[i]);
++			if (!entry || entry->address != v->address[i] || (v->address[i] & 0xffff000f) != 0x30000 ||
++			    (!strcmp(name, "mx.lvl") && v->address[i] != 0x30010) ||
++			    (!strcmp(name, "cx.lvl") && v->address[i] != 0x30000) ||
++			    (!strcmp(name, "mmcx.lvl") && v->address[i] <= 0x30010)) {
++				return false;
++			}
++			unsigned pos = 0;
++			while (pos < counts[i] && levels[pos] < minimum[first + i]) {
++				pos++;
++			}
++			if (pos == counts[i]) {
++				return false;
++			}
++			v->target[i] = pos;
++		}
++	}
++	if (!leaving) {
++		darwin_rpmh_lock();
++	}
++	if (on) {
++		if (!cepheus_read_locked(v, v->saved)) {
++			goto out;
++		}
++		for (unsigned i = 0; i < v->count; i++) {
++			if (v->saved[i] >= counts[i]) {
++				goto out;
++			}
++			if (v->target[i] < v->saved[i]) {
++				v->target[i] = v->saved[i];
++			}
++			say("camera: DRV2 %s position %u -> %u\n", names[first + i], v->saved[i], v->target[i]);
++		}
++	}
++	ok = cepheus_change_locked(v, on);
++out:
++	rails_voted = v->pending;
++	if (!leaving) {
++		darwin_rpmh_unlock();
++	}
++	return ok;
++}
++
+ /*
+  * CX and MX at the camera's levels, or given back (`on' false). True: RPMh has said done. The vote is marked
+  * (rails_voted) once it was sent, answered or not, and the mark goes only when RPMh has said done to its
+@@ -1930,6 +2322,9 @@
+ static bool
+ rails(bool on)
+ {
++	if (!on && cepheus_front()) {
++		return cepheus_titan_levels(false, false);
++	}
+ 	if (sm8150()) {
+ 		uint64_t pa = 0;
+ 		uint32_t mode = 0;
+@@ -1942,7 +2337,10 @@
+ 			}
+ 			bool held = mode == 7 && mailbox && camera_rx2_held(pa);
+ 			say("camera: RX2 ACTIVE CX=6 MX=4 %s, no shared rail write\n", held ? "verified" : "unavailable");
+-			return held;
++			return held && (!cepheus_front() || cepheus_titan_levels(true, true));
++		}
++		if (cepheus_front()) {
++			return cepheus_titan_levels(true, false);
+ 		}
+ 	}
+ 	uint32_t addresses[2], values[2];
+@@ -2784,7 +3182,8 @@
+ 		give_up("RPMh did not take the camera's rails");
+ 		return false;
+ 	}
+-	if (sm8150() && !rail_vote("ldoc3", true)) {    /* (PM8150L L3, 1.2 V: the CSIPHYs' mipi-csi-vdd, shared with the display's PLL) */
++	/* cepheus stock csiphy@ac67000 mipi-csi-vdd is PM8150L L3, 1200 mV, shared with display. */
++	if (sm8150() && !(cepheus_front() ? cepheus_regulated(PPID_L3C, true) : rail_vote("ldoc3", true))) {
+ 		give_up("RPMh did not take the CSIPHYs' 1.2 V rail (ldoc3)");
+ 		return false;
+ 	}
+@@ -4642,11 +5041,17 @@
+ 		show_pin(hw->sda, "the sensor's CCI data");
+ 		show_pin(hw->scl, "the sensor's CCI clock");
+ 		show_pin(hw->reset, "the sensor's reset");
++		if (cepheus_front()) {
++			show_pin(hw->vana_gpio, "CAM_VANA2");
++			(void)cepheus_regulated(PPID_L17A, true);
++			(void)cepheus_regulated(PPID_BOB, true);
++			(void)cepheus_regulated(PPID_L3C, true);
++		}
+ 		for (int i = 0; i < 3; i++) {
+ 			if (all[i]->kind == DARWIN_SUPPLY_GPIO) {
+ 				show_pin(all[i]->gpio, "a supply's switch");
+ 			} else if (all[i]->kind == DARWIN_SUPPLY_RAIL) {
+-				say("camera: a supply is the RPMh rail %s at %u mV\n", all[i]->rail, all[i]->mv);
++				say("camera: board requests RPMh rail %s at %u mV\n", all[i]->rail, all[i]->mv);
+ 			}
+ 		}
+ 		return;
+--- a/workbench/camera_driver_test.c
++++ b/workbench/camera_driver_test.c
+@@ -113,6 +113,9 @@
+  * status (as camera_wiring_test.c has it)
+  */
+ static uint32_t rsc_memory[0x10000 / 4];
++static uint32_t arc_positions[] = { 6, 4, 1 };    /* CX, MX already above the camera's floors, MMCX below */
++static unsigned arc_writes[3], bad_requests;
++static bool check_arc;
+ 
+ static bool
+ in_rsc(vm_offset_t address)
+@@ -137,6 +140,25 @@
+ 	}
+ 	rsc_memory[at / 4] = value;
+ 	if (at == tcs1 + 0x14 && !(was & 1u << 24) && (value & 1u << 24) && (value & 1u << 16)) {
++		if (check_arc) {
++			for (unsigned i = 0; i < 3 && (rsc_memory[(tcs1 + TCS_ENABLED) / 4] & (1u << i)); i++) {
++				uint32_t *cmd = &rsc_memory[(tcs1 + TCS_COMMAND(i)) / 4], addr = cmd[1];
++				if (addr >= 0x30000 && addr <= 0x30020 && !(addr & 15)) {
++					unsigned n = (addr - 0x30000) / 16;
++					if (cmd[0] == 0x108) {
++						cmd[4] = arc_positions[n];
++					} else if (cmd[0] == MSGID_WRITE_WAITED) {
++						arc_positions[n] = cmd[2];
++						arc_writes[n]++;
++					} else {
++						bad_requests++;
++					}
++				} else {
++					bad_requests++;
++				}
++				cmd[3] = 0x10101;
++			}
++		}
+ 		rsc_memory[(darwin_board()->rpmh.tcs_offset + 0x04) / 4] |= 1u << 1;
+ 	}
+ }
+@@ -569,7 +591,7 @@
+ 
+ 	board = "phone-video";
+ 	b = board_to_change();
+-	b->cameras.sensors[3].vana = (struct darwin_camera_supply){ DARWIN_SUPPLY_GPIO, 0, 2800, 107, 135 };
++	b->cameras.sensors[3].vana = (struct darwin_camera_supply){ DARWIN_SUPPLY_GPIO, 0, 2800, 107, 135, NULL };
+ 	CHECK(sensors_from_board(), "the board's sensors");
+ 	select_sensor(3);               /* (the ultra-wide one: its VDIG is GPIO 108's, its VANA now GPIO 107's) */
+ 	pins();
+@@ -689,18 +711,26 @@
+ }
+ 
+ /*
+- * An SM8150 (the Mi 9's row of the board table): the camera's top power domain, CX and MX voted at their levels
+- * through the camera's TCS, the rails the sensor's supplies are (the command database's bobc1, ldoa17, ldoc3)
+- * voted on, ldoc3 shared, the Trion PLL0 of twelve values written in its order and locked, the RCGs and branches
++ * An SM8150 (the Mi 9's row of the board table): preserve existing CX and MX votes, raise and restore MMCX,
++ * verify L3C through the PMIC observer, the Trion PLL0 of twelve values written in its order and locked, the RCGs and branches
+  * on, and the CSIPHY of that SoC (v1.1, 0x1000 apart) configured for a two-lane D-PHY. The sensor itself is not
+  * driven here: the front camera's table is the phone's own and is not in this repository.
+  */
+ static void
+ sm8150_titan(void)
+ {
+-	static const uint16_t levels[] = { 0, 16, 48, 64, 128, 192, 256, 384 };
+-	static const struct resource list[] = { { "cx.lvl", 0x30000, levels, sizeof(levels) }, { "mx.lvl", 0x30010, levels, sizeof(levels) },
+-		{ "bobc1", 0x3c000, NULL, 0 }, { "ldoa17", 0x3c020, NULL, 0 }, { "ldoc3", 0x3c040, NULL, 0 } };
++	static const uint16_t cx[] = { 0, 16, 64, 128, 192, 256, 384, 416 };
++	static const uint16_t mx[] = { 0, 16, 128, 192, 256, 320, 384, 416 };
++	static const struct resource list[] = { { "cx.lvl", 0x30000, cx, sizeof(cx) }, { "mx.lvl", 0x30010, mx, sizeof(mx) },
++		{ "mmcx.lvl", 0x30020, cx, sizeof(cx) } };
++	static const struct resource vrm[] = {
++		{ "bobc1", 0x40300, NULL, 0 }, { "ldoa17", 0x41300, NULL, 0 }, { "ldoc3", 0x41e00, NULL, 0 } };
++	static struct spmi_peripheral l3c = { .id = 0x542, .reg = {
++		[4] = 4, [5] = 0x6b, [8] = 0x87, [0x40] = 0xb0, [0x41] = 4, [0x45] = 7, [0x46] = 0x80 } };
++	static struct spmi_peripheral l17a = { .id = 0x150, .reg = {
++		[4] = 4, [5] = 0x7d, [8] = 0x87, [0x40] = 0xb8, [0x41] = 0xb, [0x45] = 7, [0x46] = 0x80 } };
++	static struct spmi_peripheral bob = { .id = 0x5a0, .reg = {
++		[4] = 0x29, [5] = 5, [8] = 0x86, [0x40] = 0xe0, [0x41] = 0xc, [0x45] = 6, [0x46] = 0x80 } };
+ 	struct darwin_board *b;
+ 
+ 	board = "cepheus";
+@@ -709,9 +739,26 @@
+ 	CHECK(sensors_from_board(), "the board's sensors: %s", log_text);
+ 	select_sensor(0);               /* (the front one: S5K3T1 on CSIPHY 2) */
+ 	empty();
+-	slave(0, CMD_DB_ARC, list, 5);
++	slave(0, CMD_DB_ARC, list, 3);
++	slave(1, CMD_DB_VRM, vrm, 3);
+ 	cmd_db = DB;
++	cmd_db_bytes = SIZE;
+ 	rsc = b->rpmh.rsc;
++	rsc_memory[RSC_TCS_BASE / 4] = 3;
++	check_arc = true;
++	arbiter_there();
++	spmi_channel(10, &l3c, 1);
++	spmi_channel(11, &l17a, 1);
++	spmi_channel(12, &bob, 1);
++	CHECK(darwin_spmi_map(&arb), "the SM8150 arbiter mapped");
++	CHECK(hw->vana_gpio == 118 && hw->vio.gpio == 132 && cepheus_regulated(PPID_BOB, true) &&
++	    cepheus_regulated(PPID_L17A, true), "Mi 9 BOB 3296 mV and L17A 3000 mV: %s", log_text);
++	l17a.reg[0x40] = 0xc0;
++	CHECK(!cepheus_regulated(PPID_L17A, false), "VDIG 3008 mV refused");
++	l17a.reg[0x40] = 0xb8;
++	bob.reg[8] &= ~0x80u;
++	CHECK(!cepheus_regulated(PPID_BOB, false), "BOB not ready refused");
++	bob.reg[8] |= 0x80;
+ 	camcc = b->camera.camcc;
+ 	gcc = b->clocks.gcc;
+ 	smmu = b->smmu.apps;
+@@ -729,7 +776,9 @@
+ 	CHECK(b->camera.pll0_config_count == 12 && b->camera.csiphy_stride == 0x1000, "the SM8150's camera { }: %u values, stride %#x",
+ 	    b->camera.pll0_config_count, b->camera.csiphy_stride);
+ 	CHECK(titan_up() && !broken, "the top power domain, the rails, the Trion PLL0 and the clocks: %s", log_text);
+-	CHECK(logged("RPMh took the rail ldoc3"), "ldoc3 voted: %s", log_text);
++	CHECK(logged("PMIC L3C") && !spmi.writes && !bad_requests, "ldoc3 observed, left alone: %s", log_text);
++	CHECK(arc_positions[0] == 6 && arc_positions[1] == 4 && arc_positions[2] == 3 && !arc_writes[0] &&
++	    !arc_writes[1] && arc_writes[2] == 1, "preserve CX and MX and raise only MMCX: %s", log_text);
+ 	CHECK(*cell(camcc + b->camera.pll0 + PLL_L_VAL) == 0x3e && *cell(camcc + b->camera.pll0 + PLL_CONFIG_CTL) == 0x20485699 &&
+ 	    *cell(camcc + b->camera.pll0 + PLL_TEST_CTL_U1) == 0x20 && *cell(camcc + b->camera.pll0 + PLL_USER_CTL_U1) == 0xd0,
+ 	    "the Trion PLL0's words in their registers: L %#x, config %#x, test_u1 %#x, user_u1 %#x",
+@@ -746,11 +795,14 @@
+ 	    *cell(csiphy + 0x82c + 8));
+ 	titan_down();
+ 	CHECK(!broken, "down: %s", log_text);
++	CHECK(!rails_voted && arc_positions[2] == 1 && arc_writes[2] == 2 && !arc_writes[0] && !arc_writes[1] &&
++	    !spmi.writes && !bad_requests, "the inherited votes and regulator restored: %s", log_text);
++	check_arc = false; /* generic rail_vote tests below */
+ 	/* a rail is voted at resource + 4 (1 on, 0 off); a shared one, once on, is not the camera's to turn off */
+-	CHECK(rail_vote("ldoa17", true) && rsc_memory[(RSC_TCS(1) + TCS_COMMAND(0) + 4) / 4] == 0x3c024 &&
++	CHECK(rail_vote("ldoa17", true) && rsc_memory[(RSC_TCS(1) + TCS_COMMAND(0) + 4) / 4] == 0x41304 &&
+ 	    rsc_memory[(RSC_TCS(1) + TCS_COMMAND(0) + 8) / 4] == 1, "ldoa17 on: address %#x value %u: %s",
+ 	    rsc_memory[(RSC_TCS(1) + TCS_COMMAND(0) + 4) / 4], rsc_memory[(RSC_TCS(1) + TCS_COMMAND(0) + 8) / 4], log_text);
+-	CHECK(rail_vote("ldoa17", false) && rsc_memory[(RSC_TCS(1) + TCS_COMMAND(0) + 4) / 4] == 0x3c024 &&
++	CHECK(rail_vote("ldoa17", false) && rsc_memory[(RSC_TCS(1) + TCS_COMMAND(0) + 4) / 4] == 0x41304 &&
+ 	    rsc_memory[(RSC_TCS(1) + TCS_COMMAND(0) + 8) / 4] == 0, "ldoa17 off: address %#x value %u: %s",
+ 	    rsc_memory[(RSC_TCS(1) + TCS_COMMAND(0) + 4) / 4], rsc_memory[(RSC_TCS(1) + TCS_COMMAND(0) + 8) / 4], log_text);
+ 	CHECK(rail_vote("bobc1", true) && rail_vote("bobc1", false) && logged("the rail bobc1 is shared: left on"),

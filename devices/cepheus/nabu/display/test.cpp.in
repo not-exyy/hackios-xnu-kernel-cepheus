@@ -1,0 +1,54 @@
+#undef NDEBUG
+
+#include <stdint.h>
+#include <stddef.h>
+#include <assert.h>
+#include <string.h>
+
+static bool scanWaitRows(int32_t first, int32_t end, uint64_t) {
+    assert(first >= 0 && first < end && end <= 2340);
+    return first != 32;
+}
+static bool scanInTime(int32_t, uint64_t) { return true; }
+static void toPanel(uint8_t *out, const uint8_t *in, size_t count, uint32_t dim) {
+    assert(dim >= 256);
+    memcpy(out, in, count);
+}
+
+// @PATCH@
+
+static const size_t count = 1080u * 2340u;
+static uint32_t in[count], out[count + 2];
+
+int main() {
+    Frame frame = {(uint8_t *)(out + 1), (uint8_t *)in, 2340, 4320, 0, {0, 0}};
+    CepheusTint &t = frame.fTint;
+    for (unsigned w = 0; w <= 1001; ++w) {
+        t.configure(w);
+        assert(t.enabled() == (w != 0));
+        unsigned level = w > 1000 ? 1000 : w;
+        unsigned g = 32768 - (unsigned)(32768.0 * 0.22 * level / 1000 + 0.5);
+        unsigned b = 32768 - (unsigned)(32768.0 * 0.52 * level / 1000 + 0.5);
+        assert(g == t.green && b == t.blue);
+        for (unsigned x = 0; x <= 255; ++x) {
+            uint32_t src = 0x879a0000u | (x << 8) | (255 - x), dst = 0;
+            t.copy(&dst, &src, 1);
+            assert(dst == (0x879a0000u | ((unsigned)(x*g/32768.0 + 0.5) << 8)
+                           | (unsigned)((255-x)*b/32768.0 + 0.5)));
+        }
+    }
+    memset(in, 255, sizeof(in));
+    for (unsigned workers = 1; workers <= 8; ++workers) {
+        t.configure(workers == 1 ? 0 : 1000);
+        out[0] = out[count + 1] = 0xdeadbeef;
+        memset(out + 1, 0, sizeof(in));
+        for (unsigned i = 0; i < workers; ++i)
+            frame.copyCepheusShare(i, workers, 1, 256);
+        assert(frame.fScanLate == workers);
+        for (size_t i = 0; i < count; ++i) {
+            assert(in[i] == 0xffffffffu);
+            assert(out[i+1] == (workers == 1 ? 0xffffffffu : 0xffffc77au));
+        }
+        assert(out[0] == 0xdeadbeef && out[count + 1] == 0xdeadbeef);
+    }
+}

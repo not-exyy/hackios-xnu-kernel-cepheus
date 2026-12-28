@@ -1,0 +1,111 @@
+--- a/drivers/board/camera.c
++++ b/drivers/board/camera.c
+@@ -2494,15 +2494,16 @@
+ struct rcg {
+ 	const char *    name;
+ 	uint32_t        khz;
+-	bool            odd;            /* from PLL0's odd output, not its even one */
++	bool            odd;            /* use PLL0's odd output on both SoCs */
++	bool            odd_sm8150;     /* SM8150 takes CPHY_RX and CSID from PLL0 odd / 1 (camcc-sm8150.c) */
+ 	uint32_t        cmd, source, divider;
+ };
+ static struct rcg rcgs[] = {                    /* (where each is: the SoC file's camera { }, in clocks_up()) */
+ 	{ .name = "slow_ahb", .khz = 80000, .odd = false },            /* (an SM7325's PLL0 even, 600 MHz, / 7.5) */
+ 	{ .name = "camnoc_axi", .khz = 150000, .odd = false },         /* / 4 */
+-	{ .name = "cphy_rx", .khz = 400000, .odd = false },            /* / 1.5 */
++	{ .name = "cphy_rx", .khz = 400000, .odd_sm8150 = true },       /* SM7325: even / 1.5 */
+ 	{ .name = "csiNphytimer", .khz = 300000, .odd = false },       /* / 2 (the sensor's CSIPHY's) */
+-	{ .name = "ife_lite_0_csid", .khz = 400000, .odd = false },    /* / 1.5 */
++	{ .name = "ife_lite_0_csid", .khz = 400000, .odd_sm8150 = true }, /* SM7325: even / 1.5 */
+ 	{ .name = "ife_lite_0", .khz = 400000, .odd = true },          /* (PLL0 odd, 400 MHz, / 1) */
+ };
+ 
+@@ -2512,12 +2513,13 @@
+ {
+ 	for (unsigned i = 0; i < sizeof(rcgs) / sizeof(rcgs[0]); i++) {
+ 		struct rcg *r = &rcgs[i];
+-		uint32_t parent = pll0_output_khz(r->odd), halves = 2 * parent / r->khz;
+-
+-		r->source = r->odd ? CAMERA.pll0_odd_source : CAMERA.pll0_even_source;
++		bool odd = r->odd || (r->odd_sm8150 && sm8150());
++		uint32_t parent = pll0_output_khz(odd), halves = 2 * parent / r->khz;
++
++		r->source = odd ? CAMERA.pll0_odd_source : CAMERA.pll0_even_source;
+ 		if (halves < 2 || halves > 32 || halves * r->khz != 2 * parent) {
+ 			say("camera: %s at %u kHz is no whole number of halves of PLL0's %s output (%u kHz)\n", r->name, r->khz,
+-			    r->odd ? "odd" : "even", parent);
++			    odd ? "odd" : "even", parent);
+ 			return false;
+ 		}
+ 		r->divider = halves - 1;
+@@ -3000,7 +3002,7 @@
+ 	return false;
+ }
+ 
+-/* cam_ife_csid_global_reset() and reset_regs(): interrupts masked and cleared, then the registers, then the hardware. */
++/* cam_ife_csid_global_reset(): lite175 on SM8150 resets hardware before registers and waits 3 ms. */
+ static bool
+ csid_reset(void)
+ {
+@@ -3018,7 +3020,9 @@
+ 	for (unsigned r = 0; r < 4; r++) {
+ 		blk_put(csid, "CSID", CSID_RDI0_CFG0 + 0x100 * r, 2, false);
+ 	}
+-	for (unsigned hw = 0; hw < 2; hw++) {
++	for (unsigned step = 0; step < 2; step++) {
++		bool hw = sm8150() ? step == 0 : step == 1;
++
+ 		blk_put(csid, "CSID", CSID_TOP_IRQ_CLEAR, 1, false);
+ 		blk_put(csid, "CSID", CSID_IRQ_CMD, 1, false);
+ 		if (hw) {
+@@ -3038,6 +3042,9 @@
+ 		}
+ 		blk_put(csid, "CSID", CSID_TOP_IRQ_CLEAR, 1, false);
+ 		blk_put(csid, "CSID", CSID_IRQ_CMD, 1, false);
++	}
++	if (sm8150()) {
++		wait_ms(3);
+ 	}
+ 	say("camera: CSID-lite 0 reset (version %#x)\n", rd(csid + CSID_HW_VERSION));
+ 	return true;
+@@ -3809,6 +3816,30 @@
+ 	}
+ 	say("camera: the exposure set to %u lines, gain %#x, %u extra lines a frame\n", shutter, gain, vblank);
+ 	return true;
++}
++
++/* A missing IFE completion can also mean the sensor never started streaming.
++ * Sample the SMIA frame counter before stream-off only after a timeout. */
++static void
++s5k3t1_show_counter(void)
++{
++	const uint8_t reg[] = { 0x00, 0x05 };
++
++	for (unsigned sample = 1; sample <= 2; sample++) {
++		uint8_t value = 0;
++
++		if (leaving || broken) {
++			return;
++		}
++		if (i2c_transfer(&cci_bus, sensor_address(), reg, sizeof(reg), &value, 1)) {
++			say("camera: S5K3T1 frame counter 0x0005 sample %u: 0x%02x\n", sample, value);
++		} else {
++			say("camera: S5K3T1 frame counter 0x0005 sample %u: no reply\n", sample);
++		}
++		if (sample == 1) {
++			wait_ms(80);
++		}
++	}
+ }
+ 
+ static void
+@@ -3912,6 +3943,9 @@
+ 		}
+ 		show_paths("after the frames");
+ 		show_csiphy("after the frames");
++		if (h->frames == 0 && cepheus_front()) {
++			s5k3t1_show_counter();
++		}
+ 		(void)sensor_table("off");
+ 	}
+ 	smmu_faults();

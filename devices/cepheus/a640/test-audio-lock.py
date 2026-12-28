@@ -27,6 +27,19 @@ tl: p 5 1 0 0 at 125700000
 
 
 class AudioProof(unittest.TestCase):
+    def test_long_playback_with_silent_tail(self):
+        quiet = GOOD.replace('peaks in 3276, out 3276', 'peaks in 0, out 3')
+        report = 'sound: the guard, 5 s: peaks in 5128, out 4921 (of 32768)\n'
+        long_play = quiet.replace('CEPHEUS_HAL speaker_stop', report + 'CEPHEUS_HAL speaker_stop')
+        for hal_only in [True, False]:
+            state = correlate(long_play, hal_only)
+            self.assertTrue(state['verified'])
+            self.assertEqual((state['guard_peak_in'], state['guard_peak_out']), (5128, 4921))
+            self.assertEqual(state['guard_window'], '5 s')
+            for bad in (report + quiet, quiet + report, long_play.replace('out 4921', 'out 0'),
+                        long_play.replace('until the amplifiers stopped', 'truncated')):
+                self.assertFalse(correlate(bad, hal_only)['verified'])
+
     def test_isolated_playback(self):
         state = correlate(GOOD)
         self.assertTrue(state['verified'])

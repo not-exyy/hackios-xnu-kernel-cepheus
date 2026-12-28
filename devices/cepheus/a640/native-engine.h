@@ -7,6 +7,7 @@
 #define CEPHEUS_NATIVE_ENGINE_H
 
 #include "smmu.h"
+#include "adreno640_hfi_plan.h"
 #include "adreno640_vayu_clock.h"
 #include "adreno640_vayu_hfi.h"
 #include "native-memory.h"
@@ -27,6 +28,27 @@ static struct v640_native_dma v640_blit_dma;
 static struct v640_native_dma v640_render_dma;
 static struct v640_native_dma v640_compute_dma;
 static uint32_t v640_native_mode;
+static bool v640_native_gx345;
+extern bool hakios_loader_stop_requested(void);
+
+/* Confirm the same stock PERF row in the live ARC data before sending
+ * the unchanged PERF_TABLE. This check is specific to the optional GX test. */
+static bool
+v640_native_opp(const struct hfi_perf_table *perf)
+{
+	if (!v640_native_gx345)
+		return true;
+	if (perf->gpu_levels != 6 || perf->gmu_levels != 2 ||
+	    perf->gpu[2].khz != 345000 || perf->gpu[2].vote != 0x00800204 ||
+	    perf->gpu[2].acd != UINT32_MAX || perf->gmu[1].vote != 0x00400202 ||
+	    perf->gmu[1].khz != 200000)
+		return false;
+	for (unsigned i = 0; i < perf->gpu_levels; i++) {
+		if (i != 2 && (perf->gpu[i].khz == 345000 || perf->gpu[i].vote == 0x00800204))
+			return false;
+	}
+	return true;
+}
 static bool v640_blit_verified;
 static bool v640_render_verified;
 static bool v640_compute_verified;
@@ -263,6 +285,12 @@ adreno640_native_engine(void)
 	if (r.stage == 5 && r.worker_status == V640_WORKER_OK)
 		(void)v640_smmu_domain_trial(&r, V640_SMMU_GPU_GX);
 done:
+	if (v640_native_gx345) {
+		printf("adreno-native: GX test MHz=345 row=2 perf_ack=%#x perf_echo=%#x perf_result=%u "
+		    "vote_ack=%#x vote_echo=%#x vote_result=%u measured_hz=%u\n",
+		    r.gmu_boot.ack, r.gmu_boot.echo, r.gmu_boot.verdict,
+		    r.gpu_gx.ack[2], r.gpu_gx.echo[2], r.gpu_gx.verdict[2], r.gpu_gx.hz);
+	}
 	printf("adreno: A640 native CP baseline status=%#x irq=%#x cpirq=%#x protect=%#x io_failed=%u mismatch=%#x expected=%#x observed=%#x\n",
 	    r.gpu_cp.status, r.gpu_cp.irq, r.gpu_cp.cp_irq, r.gpu_cp.protect,
 	    (unsigned)v640_io_failed, r.gmu_boot.mismatch_register, r.gmu_boot.expected, r.gmu_boot.observed);

@@ -58,6 +58,12 @@ struct Rig {
         std::string why;
         queue = CommandQueue::make(*gpu, &why);
     }
+    // Exercise the tile encoder on the fake even when the profile defaults to sysmem.
+    std::shared_ptr<CommandBuffer> gmemCommandBuffer() {
+        auto cb = queue->commandBuffer();
+        cb->setGmem(true);
+        return cb;
+    }
     FakeGpu* fake;
     std::unique_ptr<Gpu> gpu;
     std::shared_ptr<CommandQueue> queue;
@@ -221,6 +227,23 @@ struct Encoded {
             i += 1 + h.count;
         }
         return v;
+    }
+    // Gen2 writes RB_RENDER_CNTL with tracker 2 so the CP can order the change with rendering.
+    size_t renderCntlWord() const {
+        using namespace a6xx;
+        if (!kIsA640) return findReg(REG_A6XX_RB_RENDER_CNTL);
+        const auto& w = stream.words();
+        for (size_t i = 0; i < w.size();) {
+            const auto h = pm4::decode(w[i]);
+            if (h.kind == pm4::Header::kCommand && h.opcode == CP_REG_WRITE && h.count == 3 &&
+                w[i + 1] == 2 && w[i + 2] == REG_A6XX_RB_RENDER_CNTL) return i + 3;
+            i += 1 + h.count;
+        }
+        return size_t(-1);
+    }
+    uint32_t renderCntl() const {
+        const size_t i = renderCntlWord();
+        return i == size_t(-1) ? kNone : stream.words()[i];
     }
     // how many type-4 writes cover REG
     uint32_t writes(uint32_t r) const {
@@ -714,8 +737,9 @@ TEST(render_encodes_the_first_triangles_registers) {
     CHECK_EQ(e.reg(REG_A6XX_GRAS_2D_RESOLVE_CNTL_2), 0x003f003fu);
     CHECK_EQ(e.reg(REG_A6XX_RB_WINDOW_OFFSET), 0u);
     CHECK_EQ(e.reg(REG_A6XX_SP_TP_WINDOW_OFFSET), 0u);
-    CHECK_EQ(e.reg(REG_A6XX_GRAS_BIN_CONTROL), 0x00c00000u);
-    CHECK_EQ(e.reg(REG_A6XX_RB_BIN_CONTROL), 0x00c00000u);
+    const uint32_t sysmemBin = kIsA640 ? 0x00e00000u : 0x00c00000u;
+    CHECK_EQ(e.reg(REG_A6XX_GRAS_BIN_CONTROL), sysmemBin);
+    CHECK_EQ(e.reg(REG_A6XX_RB_BIN_CONTROL), sysmemBin);
     CHECK_EQ(e.reg(REG_A6XX_RB_BIN_CONTROL2), 0u);
     {
         size_t marker = e.find(CP_SET_MARKER);
@@ -756,7 +780,7 @@ TEST(render_encodes_the_first_triangles_registers) {
     CHECK_EQ(e.reg(REG_A6XX_GRAS_DEST_MSAA_CNTL), 4u);
     CHECK_EQ(e.reg(REG_A6XX_RB_DEST_MSAA_CNTL), 4u);
     CHECK_EQ(e.reg(REG_A6XX_RB_BLIT_GMEM_MSAA_CNTL), 0u);
-    CHECK_EQ(e.reg(REG_A6XX_RB_RENDER_CNTL), 0x10u);
+    CHECK_EQ(e.renderCntl(), 0x10u);
     CHECK_EQ(e.reg(REG_A6XX_GRAS_LRZ_CNTL), 0u);
     CHECK_EQ(e.reg(REG_A6XX_RB_LRZ_CNTL), 0u);
     CHECK_EQ(e.writes(REG_A6XX_GRAS_LRZ_CNTL), 3u);   // the static table's two and lrzOff's
@@ -859,7 +883,7 @@ TEST(render_encodes_the_first_triangles_registers) {
     CHECK_EQ(e.reg(REG_A6XX_GRAS_SU_POINT_MINMAX), 0xffc00001u);
     CHECK_EQ(e.reg(REG_A6XX_GRAS_SU_POINT_SIZE), 0x10u);
     CHECK_EQ(e.reg(REG_A6XX_GRAS_SU_POLY_OFFSET_OFFSET_CLAMP), 0u);
-    CHECK_EQ(e.reg(REG_A6XX_RB_UNKNOWN_8A30), 0u);
+    CHECK_EQ(e.reg(REG_A6XX_RB_UNKNOWN_8A30), kIsA640 ? Encoded::kNone : 0u);
     CHECK_EQ(e.reg(REG_A6XX_GRAS_SC_CNTL), 2u);
     CHECK_EQ(e.reg(REG_A6XX_PC_PRIMITIVE_CNTL_0), 0u);
     // the viewport: offsets 32, x scale 32, y scale MINUS 32 (Metal's orientation: the probe's orientation line decides),
@@ -1031,8 +1055,10 @@ TEST(render_options_switch_each_group_and_each_alternative) {
     }
     {
         Encoded e = with([](render::Options& o) { o.binControlLrzFeedback = true; });
-        CHECK_EQ(e.reg(REG_A6XX_GRAS_BIN_CONTROL), 0x03c00000u);
-        CHECK_EQ(e.reg(REG_A6XX_RB_BIN_CONTROL), 0x03c00000u);
+        // A640 forces LRZ writes off in sysmem regardless of the diagnostic feedback option.
+        const uint32_t sysmemBin = kIsA640 ? 0x00e00000u : 0x03c00000u;
+        CHECK_EQ(e.reg(REG_A6XX_GRAS_BIN_CONTROL), sysmemBin);
+        CHECK_EQ(e.reg(REG_A6XX_RB_BIN_CONTROL), sysmemBin);
     }
     {
         Encoded e = with([](render::Options& o) { o.marker = false; });
@@ -1058,9 +1084,9 @@ TEST(render_options_switch_each_group_and_each_alternative) {
     }
     {
         Encoded e = with([](render::Options& o) { o.renderCntl = false; });
-        CHECK_EQ(e.reg(REG_A6XX_RB_RENDER_CNTL), Encoded::kNone);
+        CHECK_EQ(e.renderCntl(), Encoded::kNone);
         Encoded z = with([](render::Options& o) { o.renderCntlZero = true; });
-        CHECK_EQ(z.reg(REG_A6XX_RB_RENDER_CNTL), 0u);
+        CHECK_EQ(z.renderCntl(), 0u);
     }
     {
         Encoded e = with([](render::Options& o) { o.lrzOff = false; });
@@ -1734,8 +1760,12 @@ TEST(the_fake_refuses_a_draw_whose_target_does_not_hold_together) {
     {
         // ...and a linear target with it: the RB would write flags wherever RB_MRT_FLAG_BUFFER[0] points
         Twin w;
-        w.at(REG_A6XX_RB_RENDER_CNTL) |= A6XX_RB_RENDER_CNTL_FLAG_MRTS(1);
-        CHECK(has(w.fault(), "RB_MRT_BUF_INFO[0]: tile mode 0, format 48, swap 0, FLAG_MRTS set: a linear target without FLAG_MRTS"));
+        const size_t i = w.e.renderCntlWord();
+        CHECK(i != size_t(-1));
+        if (i != size_t(-1)) {
+            w.words[i] |= A6XX_RB_RENDER_CNTL_FLAG_MRTS(1);
+            CHECK(has(w.fault(), "RB_MRT_BUF_INFO[0]: tile mode 0, format 48, swap 0, FLAG_MRTS set: a linear target without FLAG_MRTS"));
+        }
     }
     {
         Twin w;
@@ -3197,7 +3227,7 @@ TEST(draws_in_tiles_left_out_leave_the_next_one_drawn_its_whole_state) {
         o.gmemBinning = true;
         r.fake->setVscVisible(~0u);
         if (mode == 1) r.fake->setSkipInTiles(0x16u);
-        auto cb = r.queue->commandBuffer();
+        auto cb = r.gmemCommandBuffer();
         if (mode == 0) cb->setGmemOff(CommandBuffer::kGmemInlineState);
         const Program fp = flatProgram(), tp = texProgram();
         for (int i = 0; i < 9; i++) {
@@ -3261,6 +3291,9 @@ TEST(draws_in_tiles_left_out_leave_the_next_one_drawn_its_whole_state) {
     CHECK_EQ(differ, size_t(0));
 }
 
+// Grouped draws require at least eight tiles. At 828 pixels wide the A640's larger GMEM fits 1792 rows into six.
+static constexpr uint32_t kGroupedTargetHeight = a6xx::kIsA640 ? 2436u : 1792u;
+
 // The same, as CoreAnimation draws: several programs and blendings taking turns at random -- each its own static group
 // (CommandBuffer::OpenPass::statics), set again and again by its address -- and draws left out at random, many seeds of
 // it; against the same words with nothing left out, so that every address is the same in both. An untextured draw's
@@ -3286,7 +3319,7 @@ TEST(draws_of_many_static_states_left_out_at_random_leave_each_drawn_one_its_who
             auto next = [&]() { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return rng; };
             mask = next() | 1u;
             Rig r;
-            auto t = target(r, 828, 1792, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm);
+            auto t = target(r, 828, kGroupedTargetHeight, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm);
             auto tex = target(r, 64, 64, kTextureUsageRead);
             Sampler smp = nearestClamp();
             RenderPass a;
@@ -3299,12 +3332,12 @@ TEST(draws_of_many_static_states_left_out_at_random_leave_each_drawn_one_its_who
             r.fake->setVscVisible(~0u);
             if (mode == 1) r.fake->setSkipInTiles(mask);
             // (both grouped, the same words: only what the tiles leave out differs, so every address is the same in both)
-            auto cb = r.queue->commandBuffer();
+            auto cb = r.gmemCommandBuffer();
             for (int i = 0; i < 40; i++) {
                 const Program& pr = *programs[next() % 4];
                 const bool textured = &pr == &tp || &pr == &tpb;
                 texturedDraw[i] = textured;
-                Draw d = wholeDraw(6, 828, 1792);
+                Draw d = wholeDraw(6, 828, kGroupedTargetHeight);
                 if (next() % 5 == 0) d.viewport = Viewport{0, double(next() % 900), 828, 400, 0, 1};
                 CHECK(cb->draw(pr, a, d, Bindings{}, textured ? fsb : Bindings{}, o));
             }
@@ -3315,8 +3348,10 @@ TEST(draws_of_many_static_states_left_out_at_random_leave_each_drawn_one_its_who
             CHECK_EQ(st.faults, 0u);
             if (st.faults) std::printf("       %s\n", st.lastFault.c_str());
             seen[mode] = r.fake->drawsSeen();
+            CHECK(st.groupsSet > 0 && !seen[mode].empty());
             if (mode == 1) skipped = st.skippedDraws;
         }
+        CHECK(skipped > 0);
         CHECK_EQ(seen[0].size(), seen[1].size() + skipped);
         auto ignored = [&](uint32_t reg, uint32_t draw) {
             return (reg >= 0x0c00 && reg < 0x0d00) || reg == 0xa81c || reg == 0xa81d || reg == 0xa983 || reg == 0xa984 ||
@@ -3379,7 +3414,7 @@ TEST(static_groups_leave_each_draw_the_registers_it_has_without_them) {
             uint32_t rng = seed * 2654435761u;
             auto next = [&]() { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return rng; };
             Rig r;
-            auto t = target(r, 828, 1792, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm);
+            auto t = target(r, 828, kGroupedTargetHeight, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm);
             auto tex = target(r, 64, 64, kTextureUsageRead);
             Sampler smp = nearestClamp();
             std::string why;
@@ -3394,14 +3429,14 @@ TEST(static_groups_leave_each_draw_the_registers_it_has_without_them) {
             render::Options o;
             o.gmemBinning = true;
             r.fake->setVscVisible(~0u);
-            auto cb = r.queue->commandBuffer();
+            auto cb = r.gmemCommandBuffer();
             cb->setGmemOff(mode == 0 ? 0u : uint32_t(CommandBuffer::kGmemNoStatics));
             for (int i = 0; i < 60; i++) {
                 const Program& pr = *programs[next() % 6];
                 const bool textured = &pr == &tp || &pr == &tpb;
                 const bool attr = &pr == &ap || &pr == &apb;
                 texturedDraw[i] = textured;
-                Draw d = wholeDraw(6, 828, 1792);
+                Draw d = wholeDraw(6, 828, kGroupedTargetHeight);
                 if (next() % 5 == 0) d.viewport = Viewport{0, double(next() % 900), 828, 400, 0, 1};
                 CHECK(cb->draw(pr, a, d, attr ? vsb : Bindings{}, textured ? fsb : Bindings{}, o));
             }
@@ -3411,6 +3446,7 @@ TEST(static_groups_leave_each_draw_the_registers_it_has_without_them) {
             if (cb->status() != CommandBuffer::kCompleted) std::printf("       mode %d: %s | %s\n", mode, cb->error().c_str(), r.fake->stats().lastFault.c_str());
             CHECK_EQ(r.fake->stats().faults, 0u);
             seen[mode] = r.fake->drawsSeen();
+            CHECK(r.fake->stats().groupsSet > 0 && !seen[mode].empty());
         }
         CHECK_EQ(seen[0].size(), seen[1].size());
         for (size_t k = 0; k < seen[0].size() && k < seen[1].size(); k++) {
@@ -3457,6 +3493,7 @@ TEST(the_cost_of_a_draw_on_this_machine) {
         double best = 1e30;
         for (int round = 0; round < rounds; round++) {
             auto cb = r.queue->commandBuffer();
+            cb->setGmem(o.gmem);
             const auto t0 = std::chrono::steady_clock::now();
             if (hakios_bench_mark != nullptr) hakios_bench_mark(1);
             for (int i = 0; i < draws; i++) {
@@ -3469,6 +3506,7 @@ TEST(the_cost_of_a_draw_on_this_machine) {
             cb->commit();
             cb->waitUntilCompleted();
             CHECK(cb->status() == CommandBuffer::kCompleted);
+            CHECK_EQ(cb->counts().gmemPasses, o.gmem ? 1u : 0u);
         }
         std::printf("       %s, %s: %.2f us a draw at best (%d draws a buffer, %d rounds)\n",
                     (const char*[]){"one program", "a textured one", "two taking turns"}[shape % 3], shape >= 3 ? "in tiles" : "in memory", best,
@@ -5026,7 +5064,7 @@ TEST(a_draw_that_reads_its_target_gets_the_target_as_a_texture_and_a_barrier_bef
     // In GMEM the fetch reads the attachment's bin where the draws before it in the tile left it: GMEM's layout
     // (TILE6_2), the bin's rows (64 pixels of 4 bytes), at the bin's place (0), no swap; and with no barrier, which would
     // flush a tile's colour to memory the fetch no longer reads
-    auto g = r.queue->commandBuffer();
+    auto g = r.gmemCommandBuffer();
     CHECK(g->draw(fb, pass, wholeDraw(6), Bindings{}, Bindings{}));
     CHECK(g->draw(fb, pass, wholeDraw(6), Bindings{}, Bindings{}));
     g->commit();
@@ -5252,9 +5290,11 @@ TEST(a_stencil_attachment_is_the_s8_plane_and_its_test_the_draws_state) {
     CHECK_EQ(r.fake->stats().faults, 0u);
 }
 
-// A program longer than the instruction cache, through the fake: the preload it checks (at most 127 units, never more
-// than INSTRLEN) is what a 128-unit FS gets, and the draw completes. The twin preloads all 128 and must fault.
+// A 128-unit FS exceeds either profile's cache. The encoder preloads only the supported prefix,
+// and the fake rejects the same stream with the preload one unit above that limit.
 TEST(a_program_longer_than_the_instruction_cache_is_preloaded_in_part) {
+    using namespace a6xx;
+    constexpr uint32_t preload = kIsA640 ? 64 : 127;
     Rig r;
     auto t = target(r);
     RenderPass pass;
@@ -5267,7 +5307,7 @@ TEST(a_program_longer_than_the_instruction_cache_is_preloaded_in_part) {
     auto cb = drawOnce(r, p, pass, wholeDraw(3));
     CHECK(cb->status() == CommandBuffer::kCompleted);
     if (cb->status() != CommandBuffer::kCompleted) std::printf("       %s | %s\n", cb->error().c_str(), r.fake->stats().lastFault.c_str());
-    // the twin: the FS program's preload raised to the whole 128 units, which the fake refuses as this GPU hangs on it
+    // The twin crosses the profile's limit without changing INSTRLEN or the backing object.
     Encoded e(r, p, pass, wholeDraw(3));
     CHECK(e.ok);
     std::vector<uint32_t> w = e.stream.words();
@@ -5277,13 +5317,15 @@ TEST(a_program_longer_than_the_instruction_cache_is_preloaded_in_part) {
         const uint32_t type = (d0 & a6xx::CP_LOAD_STATE6_0_STATE_TYPE__MASK) >> a6xx::CP_LOAD_STATE6_0_STATE_TYPE__SHIFT;
         const uint32_t block = (d0 & a6xx::CP_LOAD_STATE6_0_STATE_BLOCK__MASK) >> a6xx::CP_LOAD_STATE6_0_STATE_BLOCK__SHIFT;
         if (type == a6xx::ST6_SHADER && block == a6xx::SB6_FS_SHADER) {
-            CHECK_EQ((d0 & a6xx::CP_LOAD_STATE6_0_NUM_UNIT__MASK) >> a6xx::CP_LOAD_STATE6_0_NUM_UNIT__SHIFT, 127u);
-            w[i + 1] = (d0 & ~a6xx::CP_LOAD_STATE6_0_NUM_UNIT__MASK) | a6xx::CP_LOAD_STATE6_0_NUM_UNIT(128);
+            CHECK_EQ((d0 & a6xx::CP_LOAD_STATE6_0_NUM_UNIT__MASK) >> a6xx::CP_LOAD_STATE6_0_NUM_UNIT__SHIFT, preload);
+            w[i + 1] = (d0 & ~a6xx::CP_LOAD_STATE6_0_NUM_UNIT__MASK) | a6xx::CP_LOAD_STATE6_0_NUM_UNIT(preload + 1);
             found = true;
         }
     }
     CHECK(found);
-    CHECK(has(faultOf(r, w), "a program preload of 128 units: 128 hangs this GPU"));
+    const std::string fault = faultOf(r, w);
+    CHECK(has(fault, kIsA640 ? "a program preload of 65 units: the instruction cache holds 64"
+                            : "a program preload of 128 units: the instruction cache holds 127"));
 }
 
 // Occlusion queries (-setVisibilityResultMode:offset:): around the draw the running sample count is copied out twice
@@ -6085,6 +6127,25 @@ uint32_t coordsWrong(const Texture& t, uint32_t salt = 0) {
 }
 }  // namespace
 
+TEST(selected_profile_default_gmem_policy) {
+    Rig r;
+    auto t = target(r);
+    RenderPass a;
+    a.color0 = t.get();
+    auto cb = r.queue->commandBuffer();
+    cb->setProfile(true);
+    CHECK(cb->draw(flatProgram(), a, wholeDraw(), Bindings{}, Bindings{}));
+    cb->commit();
+    cb->waitUntilCompleted();
+    CHECK(cb->status() == CommandBuffer::kCompleted);
+    const auto s = r.fake->stats();
+    CHECK_EQ(s.faults, 0u);
+    CHECK_EQ(s.draws, 1u);
+    CHECK_EQ(cb->counts().gmemPasses, a6xx::kIsA640 ? 0u : 1u);
+    CHECK_EQ(s.tiles, a6xx::kIsA640 ? 0u : 1u);
+    CHECK_EQ(std::string(cb->passSysmemWhy(0)).find("GMEM off") != std::string::npos, a6xx::kIsA640);
+}
+
 TEST(the_gmem_plan_fits_the_bins_in_gmem_and_covers_the_target) {
     Rig r;
     for (const auto& [w, h, f] : {std::tuple<uint32_t, uint32_t, PixelFormat>{1125, 2436, PixelFormat::kBGRA8Unorm}, {1125, 2436, PixelFormat::kRGBA16Float},
@@ -6101,14 +6162,16 @@ TEST(the_gmem_plan_fits_the_bins_in_gmem_and_covers_the_target) {
         CHECK(p.cols * p.binW >= w && (p.cols - 1) * p.binW < w && p.rows * p.binH >= h && (p.rows - 1) * p.binH < h);
         std::printf("       %ux%u %s: %u x %u tiles of %u x %u\n", w, h, t->info().name, p.cols, p.rows, p.binW, p.binH);
     }
-    // the screen at 4 bytes a pixel: two columns of 576 and twelve rows of 208, 24 tiles
+    // Two 576-pixel columns. The CCU leaves 480 KiB on A635 and 992 KiB on A640.
     {
         auto t = target(r, 1125, 2436, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm);
         RenderPass a;
         a.color0 = t.get();
         render::GmemPlan p;
         CHECK(render::gmemPlan(a, &p, nullptr));
-        CHECK(p.cols == 2 && p.rows == 12 && p.binW == 576 && p.binH == 208);
+        CHECK(p.cols == 2 && p.binW == 576);
+        CHECK_EQ(p.rows, a6xx::kIsA640 ? 6u : 12u);
+        CHECK_EQ(p.binH, a6xx::kIsA640 ? 416u : 208u);
     }
     // what stays in sysmem: a second colour attachment of another size, an integer target
     {
@@ -6138,7 +6201,7 @@ TEST(a_pass_in_gmem_loads_and_stores_every_tile_in_place) {
             o.gmem = gmem != 0;
             render::GmemPlan p;
             CHECK(render::gmemPlan(a, &p, nullptr));
-            auto cb = r.queue->commandBuffer();
+            auto cb = r.gmemCommandBuffer();
             CHECK(cb->draw(flatProgram(), a, wholeDraw(3, w, h), Bindings{}, Bindings{}, o));
             CHECK(cb->draw(flatProgram(), a, wholeDraw(3, w, h), Bindings{}, Bindings{}, o));
             cb->commit();
@@ -6172,7 +6235,7 @@ TEST(a_gmem_store_without_its_load_shows) {
     a.color0 = t.get();
     render::Options o;
     o.gmemLoad = false;
-    auto cb = r.queue->commandBuffer();
+    auto cb = r.gmemCommandBuffer();
     CHECK(cb->draw(flatProgram(), a, wholeDraw(3, 100, 37), Bindings{}, Bindings{}, o));
     cb->commit();
     cb->waitUntilCompleted();
@@ -6190,7 +6253,7 @@ TEST(a_draw_gmem_cannot_replay_sends_the_pass_to_sysmem) {
     auto vis = newBuffer(*r.gpu, 64, &why);
     RenderPass a;
     a.color0 = t.get();
-    auto cb = r.queue->commandBuffer();
+    auto cb = r.gmemCommandBuffer();
     CHECK(cb->draw(flatProgram(), a, wholeDraw(), Bindings{}, Bindings{}));
     Draw d = wholeDraw();
     d.visibilityMode = 1;
@@ -6218,7 +6281,7 @@ TEST(a_gmem_pass_of_more_draw_words_than_one_ib2_counts_runs_every_draw) {
     a.color0 = t.get();
     constexpr uint32_t kDraws = 48000;
     const uint32_t before = r.fake->stats().draws;
-    auto cb = r.queue->commandBuffer();
+    auto cb = r.gmemCommandBuffer();
     bool recorded = true;
     for (uint32_t i = 0; i < kDraws; i++) recorded = cb->draw(flatProgram(), a, wholeDraw(), Bindings{}, Bindings{}) && recorded;
     CHECK(recorded);
@@ -6245,7 +6308,7 @@ TEST(a_gmem_pass_split_by_a_draw_stores_what_dontcare_would_drop) {
         RenderPass a;
         a.color0 = t.get();
         a.store = StoreAction::kDontCare;
-        auto cb = r.queue->commandBuffer();
+        auto cb = r.gmemCommandBuffer();
         CHECK(cb->draw(flatProgram(), a, wholeDraw(), Bindings{}, Bindings{}));
         Draw d = wholeDraw();
         if (split) {
@@ -6264,12 +6327,9 @@ TEST(a_gmem_pass_split_by_a_draw_stores_what_dontcare_would_drop) {
     }
 }
 
-// CoreAnimation's main pass: two screen-sized attachments, the second with DontCare as its load. GMEM below the colour
-// cache is shared out between them by bytes a pixel, so the tiles are half as tall as one attachment's. tri_mrt writes
-// both: each tile loads and stores both, and both come back as they were (the fake draws nothing; a bin overlapping
-// the other's would scramble one of them). tri_flat writes the first alone: the second is neither loaded nor stored,
-// and has no bin, the first's taking all of GMEM -- bins 208 rows tall, 24 tiles instead of 52 (metal_gmem_off 8192:
-// the 52 as before).
+// CoreAnimation's main pass has two screen-sized attachments. With tri_mrt each tile loads and stores both.
+// The fake draws nothing, so both coordinate patterns must survive. Overlapping bins would scramble one of them.
+// With tri_flat the first attachment gets all available GMEM and the second stays in memory.
 TEST(a_pass_of_two_attachments_in_gmem_loads_and_stores_those_drawn) {
     const Program mrt{kernels::tri_flat_vs_air, kernels::tri_mrt_fs_air, Linkage{}, "tri_mrt"};
     for (int both = 0; both < 2; both++) {
@@ -6284,8 +6344,10 @@ TEST(a_pass_of_two_attachments_in_gmem_loads_and_stores_those_drawn) {
         a.more[0].load = LoadAction::kLoad;
         render::GmemPlan p;
         CHECK(render::gmemPlan(a, &p, nullptr));
-        CHECK(p.binW == 576 && p.binH == 96 && p.base[0] == 0 && p.base[1] == 0x3c000 && p.room[0] == 0x3c000 && p.room[1] == 0x3c000);
-        auto cb = r.queue->commandBuffer();
+        const uint32_t half = a6xx::kIsA640 ? 0x7c000u : 0x3c000u;
+        CHECK(p.binW == 576 && p.base[0] == 0 && p.base[1] == half && p.room[0] == half && p.room[1] == half);
+        CHECK_EQ(p.binH, a6xx::kIsA640 ? 208u : 96u);
+        auto cb = r.gmemCommandBuffer();
         CHECK(cb->draw(both ? mrt : flatProgram(), a, wholeDraw(3, 1125, 2436), Bindings{}, Bindings{}));
         CHECK(cb->draw(both ? mrt : flatProgram(), a, wholeDraw(3, 1125, 2436), Bindings{}, Bindings{}));
         cb->commit();
@@ -6296,8 +6358,8 @@ TEST(a_pass_of_two_attachments_in_gmem_loads_and_stores_those_drawn) {
         if (s.faults) std::printf("       %s\n", s.lastFault.c_str());
         CHECK_EQ(cb->counts().gmemPasses, 1u);
         const uint32_t per = both ? 2 : 1;
-        const uint32_t tiles = both ? p.tiles() : 24u;
-        CHECK_EQ(p.tiles(), 52u);
+        const uint32_t tiles = both ? p.tiles() : (a6xx::kIsA640 ? 12u : 24u);
+        CHECK_EQ(p.tiles(), a6xx::kIsA640 ? 24u : 52u);
         CHECK(s.tiles == tiles && s.tileLoads == per * tiles && s.tileStores == per * tiles);
         CHECK_EQ(coordsWrong(*t), 0u);
         CHECK_EQ(coordsWrong(*u, 0x80000000u), 0u);
@@ -6331,21 +6393,18 @@ TEST(gmem_goes_to_the_attachments_the_tiles_touch) {
     render::gmemShare(&q, 1);
     const uint32_t area[4] = {0, 0, 827, 1791};
     CHECK(render::gmemTiles(&q, area));
-    CHECK_EQ(q.rows, 13u);   // (144 rows of 832 pixels in 480 KiB; 56 bins when attachment 0 had its quarter)
+    CHECK_EQ(q.rows, a6xx::kIsA640 ? 6u : 13u);
     CHECK(q.rows * q.binH >= 1792 && q.binH * 832 * 4 <= top);
 }
 
-// GMEM shared among the attachments a pass's like touched (gmemPlan's LIKELY, CommandQueue::likelyTouched). The bases
-// are fixed as a pass opens, so CoreAnimation's main pass -- the screen, an RGBA16Float one and the R32Float path mask,
-// drawn into the first two -- had the quarter of GMEM the three-way share gave the first: 56 bins of 32 rows on the
-// phone (828 x 1792) where 38 of 48 do. Its like's last frames say which it draws into. A draw into one the like did
-// not touch ends the pass there (it has no bin) and the next pass goes on, everything kept: the fake draws nothing,
-// so each target comes back as its coordinates only if every tile loaded and stored the right rows in its own bin.
+// CommandQueue::likelyTouched predicts which attachments need bins when a pass opens. Leaving the R32Float path
+// mask out of the plan gives the screen a third of GMEM instead of a quarter and reduces the number of tiles.
+// A draw into an unplanned attachment ends the pass. Each target must keep its coordinates across the split.
 TEST(gmem_is_shared_among_the_attachments_a_passs_like_touched) {
     Rig r;
     const Program mrt{kernels::tri_flat_vs_air, kernels::tri_mrt_fs_air, Linkage{}, "tri_mrt"};
     const Program flat = flatProgram();
-    // the phone's main pass, planned: 56 bins among all three, 38 among the two drawn into
+    // The phone's main pass, planned for all three attachments and for the two drawn into.
     {
         auto t = target(r, 828, 1792, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm);
         auto u = target(r, 828, 1792, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kRGBA16Float);
@@ -6361,8 +6420,10 @@ TEST(gmem_is_shared_among_the_attachments_a_passs_like_touched) {
         render::gmemShare(&all, 3);
         render::gmemShare(&two, 3);
         CHECK(render::gmemTiles(&all, whole) && render::gmemTiles(&two, whole));
-        CHECK(all.tiles() == 56 && all.binH == 32);
-        CHECK(two.tiles() == 38 && two.binH == 48);
+        CHECK_EQ(all.tiles(), a6xx::kIsA640 ? 28u : 56u);
+        CHECK_EQ(all.binH, a6xx::kIsA640 ? 64u : 32u);
+        CHECK_EQ(two.tiles(), a6xx::kIsA640 ? 19u : 38u);
+        CHECK_EQ(two.binH, a6xx::kIsA640 ? 96u : 48u);
         CHECK(two.room[0] >= two.binW * two.binH * 4 && two.room[1] >= two.binW * two.binH * 8 && two.base[0] + two.room[0] <= two.base[1]);
     }
     auto t = target(r, 1125, 2436, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm);
@@ -6379,7 +6440,7 @@ TEST(gmem_is_shared_among_the_attachments_a_passs_like_touched) {
     a.more[1].load = LoadAction::kLoad;
     uint32_t tilesBefore = 0;
     auto frame = [&](std::initializer_list<const Program*> draws, uint32_t gmemOff) {
-        auto cb = r.queue->commandBuffer();
+        auto cb = r.gmemCommandBuffer();
         cb->setGmemMinDraws(1);   // (as the plug-in's 56: a pass's like known by its kind and place)
         cb->setGmemOff(gmemOff);
         for (const Program* p : draws) CHECK(cb->draw(*p, a, wholeDraw(3, 1125, 2436), Bindings{}, Bindings{}));
@@ -6393,15 +6454,17 @@ TEST(gmem_is_shared_among_the_attachments_a_passs_like_touched) {
         tilesBefore = s.tiles;
         return std::make_pair(cb->counts(), tiles);
     };
-    // the first time, no like: shared among all three (102 bins of 48 rows); then among the two it drew into (78 of 64)
+    // The first pass shares among all three, the next among the two it drew into.
+    constexpr uint32_t tilesWithMask = a6xx::kIsA640 ? 52u : 102u;
+    constexpr uint32_t tilesWithoutMask = a6xx::kIsA640 ? 40u : 78u;
     auto [c1, tiles1] = frame({&mrt, &mrt}, 0);
     auto [c2, tiles2] = frame({&mrt, &mrt}, 0);
     CHECK(c1.gmemPasses == 1 && c2.gmemPasses == 1 && c2.passes == 1);
-    CHECK_EQ(tiles1, 102u);
-    CHECK_EQ(tiles2, 78u);
+    CHECK_EQ(tiles1, tilesWithMask);
+    CHECK_EQ(tiles2, tilesWithoutMask);
     // ...as before with metal_gmem_off 65536
     auto [c3, tiles3] = frame({&mrt, &mrt}, CommandBuffer::kGmemNoLikely);
-    CHECK_EQ(tiles3, 102u);
+    CHECK_EQ(tiles3, tilesWithMask);
     // a like that drew into the screen alone for a while (kLikelyTimes), then a draw into the second: the pass ends at it
     for (uint32_t i = 0; i < CommandQueue::kLikelyTimes; i++) frame({&flat, &flat}, 0);
     auto [c4, tiles4] = frame({&flat, &mrt, &mrt}, 0);
@@ -6410,7 +6473,7 @@ TEST(gmem_is_shared_among_the_attachments_a_passs_like_touched) {
     // ...and its like's next time has a bin for it: one pass
     auto [c5, tiles5] = frame({&flat, &mrt, &mrt}, 0);
     CHECK_EQ(c5.passes, 1u);
-    CHECK_EQ(tiles5, 78u);
+    CHECK_EQ(tiles5, tilesWithoutMask);
     CHECK_EQ(coordsWrong(*t), 0u);
     CHECK_EQ(coordsWrong(*u, 0x80000000u), 0u);
     CHECK_EQ(coordsWrong(*w, 0x40000000u), 0u);
@@ -6440,7 +6503,7 @@ TEST(a_pass_with_a_depth_has_gmem_for_every_attachment_whatever_its_like_touched
     rest.more[0].load = LoadAction::kLoad;
     rest.depthLoad = LoadAction::kLoad;
     auto frame = [&](std::initializer_list<const Program*> draws) {
-        auto cb = r.queue->commandBuffer();
+        auto cb = r.gmemCommandBuffer();
         cb->setGmemMinDraws(1);
         bool firstDraw = true;
         for (const Program* p : draws) {
@@ -6468,7 +6531,7 @@ TEST(a_gmem_pass_is_tiled_over_its_render_area) {
     fillCoords(*t);
     RenderPass a;
     a.color0 = t.get();
-    auto cb = r.queue->commandBuffer();
+    auto cb = r.gmemCommandBuffer();
     Draw d1 = wholeDraw(3), d2 = wholeDraw(3);
     d1.viewport = Viewport{300, 1000, 100, 50, 0, 1};
     d2.viewport = Viewport{350, 1010, 100, 50, 0, 1};
@@ -6497,7 +6560,7 @@ TEST(a_fetch_in_a_corner_reads_bins_of_the_width_its_descriptor_has) {
     a.color0 = t.get();
     render::GmemPlan whole;
     CHECK(render::gmemPlan(a, &whole, nullptr));
-    auto cb = r.queue->commandBuffer();
+    auto cb = r.gmemCommandBuffer();
     Draw d = wholeDraw(6);
     d.viewport = Viewport{300, 1000, 100, 50, 0, 1};
     CHECK(cb->draw(fb, a, d, Bindings{}, Bindings{}));
@@ -6528,7 +6591,7 @@ TEST(a_pass_heavy_in_sysmem_for_few_draws_is_tried_in_tiles_and_kept_there_if_ch
     for (int i = 0; i < 4; i++) r.queue->tuned(light, false, 300);
     uint32_t tries = 0, lightTries = 0;
     for (int i = 0; i < 32; i++) tries += r.queue->likeVerdict(heavy) > 0, lightTries += r.queue->likeVerdict(light) > 0;
-    CHECK_EQ(tries, 2u);       // tried in tiles every sixteenth time until a time comes back
+    CHECK_EQ(tries, 4u);       // tried in tiles every eighth time until a time comes back
     CHECK_EQ(lightTries, 0u);  // a light pass: its draws decide
     r.queue->tuned(heavy, true, 2500);
     uint32_t tiles = 0;
@@ -6538,6 +6601,34 @@ TEST(a_pass_heavy_in_sysmem_for_few_draws_is_tried_in_tiles_and_kept_there_if_ch
     tiles = 0;
     for (uint32_t i = 0; i < CommandQueue::kLikeRetry; i++) tiles += r.queue->likeVerdict(heavy) > 0;
     CHECK_EQ(tiles, 1u);       // sysmem by the draws, tiles again once in kLikeRetry
+}
+
+TEST(a_heavy_pass_probes_tiles_as_soon_as_two_sysmem_times_arrive) {
+    Rig r;
+    const uint64_t key = 0x3002;
+    r.queue->tuned(key, false, 8000);
+    for (int i = 0; i < 9; i++) CHECK_EQ(r.queue->likeVerdict(key), 0);
+    r.queue->tuned(key, false, 8000);
+    CHECK_EQ(r.queue->likeVerdict(key), 1);
+    r.queue->tuned(key, true, 7400);
+    CHECK_EQ(r.queue->likeVerdict(key), 1);   // a heavy pass needs only a 5% saving
+}
+
+// ...and an odd time in tiles, far above its like's in sysmem, keeps it out of tiles only until a time of the floor comes
+// back: one under half the average takes its place (the wallpaper's pass, 173 ms its one time in tiles against 10.5 in
+// sysmem)
+TEST(an_odd_dear_time_in_tiles_is_forgotten_at_the_next_cheap_one) {
+    Rig r;
+    const uint64_t key = 0x3001;
+    for (int i = 0; i < 4; i++) r.queue->tuned(key, false, 10500);
+    r.queue->tuned(key, true, 173000);
+    uint32_t tiles = 0;
+    for (uint32_t i = 0; i < CommandQueue::kLikeRetry; i++) tiles += r.queue->likeVerdict(key) > 0;
+    CHECK_EQ(tiles, 1u);       // sysmem, tiles again once in kLikeRetry
+    r.queue->tuned(key, true, 3000);
+    tiles = 0;
+    for (uint32_t i = 0; i < CommandQueue::kLikeRetry; i++) tiles += r.queue->likeVerdict(key) > 0;
+    CHECK_EQ(tiles, CommandQueue::kLikeRetry - 1);   // tiles from the one cheap time on
 }
 
 TEST(the_queue_picks_gmem_or_sysmem_by_what_each_cost_a_target) {
@@ -6563,7 +6654,7 @@ TEST(the_queue_picks_gmem_or_sysmem_by_what_each_cost_a_target) {
     RenderPass a;
     a.color0 = t.get();
     for (int round = 0; round < 2; round++) {
-        auto cb = r.queue->commandBuffer();
+        auto cb = r.gmemCommandBuffer();
         cb->setGmemTuned(true);
         CHECK(cb->draw(flatProgram(), a, wholeDraw(), Bindings{}, Bindings{}));
         cb->commit();
@@ -6573,7 +6664,7 @@ TEST(the_queue_picks_gmem_or_sysmem_by_what_each_cost_a_target) {
     }
     CHECK_EQ(r.queue->lastDraws(render::tuneKeyOf(a), 0), 1u);
     // (untuned, the default: GMEM whatever the queue knows -- what a test asking for GMEM gets)
-    auto u = r.queue->commandBuffer();
+    auto u = r.gmemCommandBuffer();
     CHECK(u->draw(flatProgram(), a, wholeDraw(), Bindings{}, Bindings{}));
     u->commit();
     u->waitUntilCompleted();
@@ -6594,7 +6685,7 @@ TEST(gmem_for_a_pass_of_enough_draws_decided_at_its_end) {
     for (const auto& [draws, fetch, want, weighted] :
          {std::tuple<int, bool, uint32_t, bool>{1, false, 0, true}, {3, false, 1, true}, {1, false, 0, true}, {2, true, 1, true}, {1, true, 1, true},
           {1, true, 0, false}}) {
-        auto cb = r.queue->commandBuffer();
+        auto cb = r.gmemCommandBuffer();
         cb->setGmemMinDraws(2);
         cb->setGmemOff(CommandBuffer::kGmemAlwaysDual | (weighted ? 0u : CommandBuffer::kGmemFetchWeight));
         for (int i = 0; i < draws; i++) CHECK(cb->draw(fetch ? fb : flatProgram(), a, wholeDraw(6), Bindings{}, Bindings{}));
@@ -6607,7 +6698,7 @@ TEST(gmem_for_a_pass_of_enough_draws_decided_at_its_end) {
     }
     std::string why;
     auto vis = newBuffer(*r.gpu, 64, &why);
-    auto cb = r.queue->commandBuffer();
+    auto cb = r.gmemCommandBuffer();
     cb->setGmemMinDraws(2);
     cb->setGmemOff(CommandBuffer::kGmemAlwaysDual);   // (both ways, decided at the end: what this is about)
     CHECK(cb->draw(flatProgram(), a, wholeDraw(), Bindings{}, Bindings{}));
@@ -6635,7 +6726,7 @@ TEST(a_pass_of_fetching_draws_weighs_more_toward_gmem) {
     // (and one fetch among few draws is enough: the path renderer's passes of a handful of draws, 293 ms in sysmem)
     for (const auto& [plain, fetching, off, want] :
          {std::tuple<int, int, bool, uint32_t>{35, 12, false, 1}, {35, 0, false, 0}, {35, 12, true, 0}, {7, 2, false, 1}, {7, 2, true, 0}, {9, 0, false, 0}}) {
-        auto cb = r.queue->commandBuffer();
+        auto cb = r.gmemCommandBuffer();
         cb->setGmemMinDraws(56);
         cb->setGmemOff(CommandBuffer::kGmemAlwaysDual | (off ? CommandBuffer::kGmemFetchWeight : 0u));
         // (the plain ones first: the fake keeps tri_fb's constant load for the stage after it, and a plain program's
@@ -6658,7 +6749,7 @@ TEST(a_pass_whose_like_was_light_is_recorded_for_sysmem_alone) {
     RenderPass a;
     a.color0 = t.get();
     for (const auto& [draws, want, light] : {std::tuple<int, uint32_t, bool>{1, 0, false}, {10, 0, true}, {10, 1, false}, {1, 0, false}, {10, 1, false}}) {
-        auto cb = r.queue->commandBuffer();
+        auto cb = r.gmemCommandBuffer();
         cb->setGmemMinDraws(8);
         cb->setGmemOff(CommandBuffer::kGmemAlwaysDual);   // (both ways, decided at the end: what this is about)
         for (int i = 0; i < draws; i++) CHECK(cb->draw(flatProgram(), a, wholeDraw(6), Bindings{}, Bindings{}));
@@ -6683,7 +6774,7 @@ TEST(a_pass_whose_like_was_heavy_is_recorded_for_tiles_alone) {
         a.color0 = t.get();
         for (const auto& [draws, straight, want] :
              {std::tuple<int, bool, uint32_t>{10, false, 1}, {10, true, 1}, {3, true, 1}, {3, false, 0}}) {
-            auto cb = r.queue->commandBuffer();
+            auto cb = r.gmemCommandBuffer();
             cb->setGmemMinDraws(8);
             if (off) cb->setGmemOff(CommandBuffer::kGmemAlwaysDual);
             CHECK(cb->draw(flatProgram(), a, wholeDraw(6), Bindings{}, Bindings{}));
@@ -6707,7 +6798,7 @@ TEST(a_dontcare_attachment_is_loaded_only_when_the_granules_pass_its_last_row) {
         RenderPass a;
         a.color0 = t.get();
         a.load = LoadAction::kDontCare;
-        auto cb = r.queue->commandBuffer();
+        auto cb = r.gmemCommandBuffer();
         CHECK(cb->draw(flatProgram(), a, wholeDraw(3, 100, h), Bindings{}, Bindings{}));
         cb->commit();
         cb->waitUntilCompleted();
@@ -6739,7 +6830,11 @@ TEST(a_clear_in_gmem_comes_out_as_the_fill_does) {
             // (a draw over a corner: the Clear covers the whole target all the same)
             Draw d = wholeDraw(3, 100, 37);
             d.viewport = Viewport{40, 10, 30, 12, 0, 1};
-            auto cb = drawOnce(r, flatProgram(), a, d, o);
+            auto cb = r.gmemCommandBuffer();
+            CHECK(cb->draw(flatProgram(), a, d, Bindings{}, Bindings{}, o));
+            cb->commit();
+            cb->waitUntilCompleted();
+            CHECK_EQ(cb->counts().gmemPasses, uint32_t(gm));
             CHECK(cb->status() == CommandBuffer::kCompleted);
             CHECK_EQ(r.fake->stats().faults, 0u);
             const uint8_t* p = static_cast<const uint8_t*>(t->contents());
@@ -6757,7 +6852,9 @@ TEST(a_clear_in_gmem_comes_out_as_the_fill_does) {
 // (CP_SET_BIN_DATA5) and draws USE_VISIBILITY; the target comes back as it was through the tiles' loads and stores
 TEST(a_binned_gmem_pass_bins_its_draws_then_tells_each_tile_its_streams) {
     Rig r;
-    auto t = target(r, 1125, 300, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm);
+    // Two rows of tiles on both profiles so the missing end marker below reaches a third tile.
+    constexpr uint32_t height = a6xx::kIsA640 ? 600u : 300u;
+    auto t = target(r, 1125, height, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm);
     fillCoords(*t);
     RenderPass a;
     a.color0 = t.get();
@@ -6765,8 +6862,8 @@ TEST(a_binned_gmem_pass_bins_its_draws_then_tells_each_tile_its_streams) {
     CHECK(render::gmemPlan(a, &p, nullptr));
     render::Options o;
     o.gmemBinning = true;
-    auto cb = r.queue->commandBuffer();
-    for (int i = 0; i < 3; i++) CHECK(cb->draw(flatProgram(), a, wholeDraw(3, 1125, 300), Bindings{}, Bindings{}, o));
+    auto cb = r.gmemCommandBuffer();
+    for (int i = 0; i < 3; i++) CHECK(cb->draw(flatProgram(), a, wholeDraw(3, 1125, height), Bindings{}, Bindings{}, o));
     cb->commit();
     cb->waitUntilCompleted();
     CHECK(cb->status() == CommandBuffer::kCompleted);
@@ -6782,11 +6879,14 @@ TEST(a_binned_gmem_pass_bins_its_draws_then_tells_each_tile_its_streams) {
     {
         render::Options twin = o;
         twin.gmemBinningStage = 9;
-        auto c2 = r.queue->commandBuffer();
-        for (int i = 0; i < 3; i++) CHECK(c2->draw(flatProgram(), a, wholeDraw(3, 1125, 300), Bindings{}, Bindings{}, twin));
+        auto c2 = r.gmemCommandBuffer();
+        for (int i = 0; i < 3; i++) CHECK(c2->draw(flatProgram(), a, wholeDraw(3, 1125, height), Bindings{}, Bindings{}, twin));
         c2->commit();
         c2->waitUntilCompleted();
-        CHECK(r.fake->stats().faults > s.faults);
+        const auto failed = r.fake->stats();
+        CHECK_EQ(failed.faults, s.faults + 1);
+        CHECK_EQ(failed.binData, s.binData + 2);
+        CHECK(failed.lastFault.find("RM6_BIN_END_OF_DRAWS") != std::string::npos);
     }
 }
 
@@ -6811,7 +6911,7 @@ TEST(a_binned_pass_leaves_out_the_loads_and_stores_of_tiles_no_primitive_reaches
         render::Options o;
         o.gmemBinning = true;
         r.fake->setVscVisible(k == 0 ? ~0u : 0u);
-        auto cb = r.queue->commandBuffer();
+        auto cb = r.gmemCommandBuffer();
         if (k == 3) cb->setGmemOff(CommandBuffer::kGmemUncondLoadStore);
         // (one draw where the pass clears: a draw of a pass that clears does not join the one before, which cleared too)
         for (int i = 0; i < (k == 2 ? 1 : 3); i++) CHECK(cb->draw(flatProgram(), a, wholeDraw(3, 1125, 300), Bindings{}, Bindings{}, o));
@@ -6864,7 +6964,7 @@ TEST(a_binned_pass_leaves_out_the_draws_of_tiles_no_primitive_reaches) {
         render::Options o;
         o.gmemBinning = true;
         r.fake->setVscVisible(k == 2 ? 0u : ~0u);
-        auto cb = r.queue->commandBuffer();
+        auto cb = r.gmemCommandBuffer();
         if (k == 0) cb->setGmemOff(CommandBuffer::kGmemUncondDraws);
         for (int i = 0; i < 3; i++) CHECK(cb->draw(flatProgram(), a, wholeDraw(3, 1125, 300), Bindings{}, Bindings{}, o));
         cb->commit();
@@ -6912,7 +7012,7 @@ TEST(square_bins_draw_what_strips_draw) {
         CHECK(pq.cols * pq.binW >= 1125u && pq.rows * pq.binH >= 2436u);
     }
     {
-        // (Maps' main pass: 828 x 1792, 4x BGRA8 and a memoryless 4x Depth32Float_Stencil8: 112 strips of 832 x 16)
+        // Maps' main pass at 828 x 1792, 4x BGRA8 and a memoryless 4x Depth32Float_Stencil8.
         Rig r;
         TextureDesc cd;
         cd.type = TextureType::k2DMultisample;
@@ -6943,8 +7043,8 @@ TEST(square_bins_draw_what_strips_draw) {
         render::GmemPlan ps, pq;
         CHECK(render::gmemPlan(a, &ps, nullptr));
         CHECK(render::gmemPlan(a, &pq, nullptr, ~0u, true));
-        CHECK_EQ(ps.binH, 16u);
-        CHECK(pq.cols > 1u && pq.binH > 16u);
+        CHECK_EQ(ps.binH, a6xx::kIsA640 ? 32u : 16u);
+        CHECK(pq.cols > 1u && pq.binH > ps.binH);
         CHECK(pq.tiles() <= ps.tiles() * 5 / 4);
         std::printf("       Maps' pass: strips %ux%u x %u, square %ux%u x %u\n", ps.binW, ps.binH, ps.tiles(), pq.binW, pq.binH, pq.tiles());
     }
@@ -6960,7 +7060,7 @@ TEST(square_bins_draw_what_strips_draw) {
         render::Options o;
         o.gmemBinning = true;
         r.fake->setVscVisible(~0u);
-        auto cb = r.queue->commandBuffer();
+        auto cb = r.gmemCommandBuffer();
         if (k == 1) cb->setGmemOff(CommandBuffer::kGmemSquareBins);
         Draw small = wholeDraw(3, 1125, 2436);
         small.viewport = Viewport{100, 700, 400, 300, 0, 1};
@@ -6993,7 +7093,7 @@ TEST(a_pass_tiled_over_a_corner_is_not_binned) {
     a.color0 = t.get();
     render::Options o;
     o.gmemBinning = true;
-    auto cb = r.queue->commandBuffer();
+    auto cb = r.gmemCommandBuffer();
     Draw d = wholeDraw(3);
     d.viewport = Viewport{300, 1000, 100, 50, 0, 1};
     CHECK(cb->draw(flatProgram(), a, d, Bindings{}, Bindings{}, o));
@@ -7006,7 +7106,7 @@ TEST(a_pass_tiled_over_a_corner_is_not_binned) {
     CHECK_EQ(cb->counts().binnedPasses, 0u);
     CHECK_EQ(coordsWrong(*t), 0u);
     // the whole screen's pass, after it, binned as before
-    auto c2 = r.queue->commandBuffer();
+    auto c2 = r.gmemCommandBuffer();
     CHECK(c2->draw(flatProgram(), a, wholeDraw(3, 1125, 2436), Bindings{}, Bindings{}, o));
     c2->commit();
     c2->waitUntilCompleted();
@@ -7025,7 +7125,7 @@ TEST(a_visibility_stream_overflow_turns_the_binning_off) {
     render::Options o;
     o.gmemBinning = true;
     auto pass = [&]() {
-        auto cb = r.queue->commandBuffer();
+        auto cb = r.gmemCommandBuffer();
         for (int i = 0; i < 3; i++) CHECK(cb->draw(flatProgram(), a, wholeDraw(3, 1125, 300), Bindings{}, Bindings{}, o));
         cb->commit();
         cb->waitUntilCompleted();
@@ -7055,7 +7155,7 @@ TEST(each_profiled_pass_says_why_it_was_drawn_in_sysmem) {
     RenderPass a;
     a.color0 = t.get();
     {
-        auto cb = r.queue->commandBuffer();
+        auto cb = r.gmemCommandBuffer();
         cb->setProfile(true);
         cb->setGmemMinDraws(2);
         CHECK(cb->draw(flatProgram(), a, wholeDraw(6), Bindings{}, Bindings{}));
@@ -7067,7 +7167,7 @@ TEST(each_profiled_pass_says_why_it_was_drawn_in_sysmem) {
         CHECK(cb->passSysmemWhy(1)[0] == 0);   // (past the passes)
     }
     {
-        auto cb = r.queue->commandBuffer();
+        auto cb = r.gmemCommandBuffer();
         cb->setProfile(true);
         CHECK(cb->draw(flatProgram(), a, wholeDraw(6), Bindings{}, Bindings{}));
         cb->commit();
@@ -7197,7 +7297,7 @@ TEST(a_multisample_pass_in_tiles_clears_its_bins_and_the_store_resolves) {
     p.samples = 4;
     Draw d = wholeDraw(3);
     d.depth = DepthState{1, true};
-    auto cb = r.queue->commandBuffer();
+    auto cb = r.gmemCommandBuffer();
     CHECK(cb->draw(p, a, d, Bindings{}, Bindings{}));
     cb->commit();
     cb->waitUntilCompleted();
@@ -7231,7 +7331,7 @@ TEST(a_multisample_pass_in_sysmem_is_resolved_after_it) {
     a.stencilStore = StoreAction::kStore;
     Program p = flatProgram();
     p.samples = 4;
-    auto cb = r.queue->commandBuffer();
+    auto cb = r.gmemCommandBuffer();
     CHECK(cb->draw(p, a, wholeDraw(3), Bindings{}, Bindings{}));
     cb->commit();
     cb->waitUntilCompleted();
@@ -7280,7 +7380,7 @@ TEST(a_draw_in_a_multisample_tile_fetches_its_bin_and_tests_its_depth_there) {
     CHECK_EQ(e.reg(REG_A6XX_RB_DEPTH_BUFFER_INFO + 5), plan.depthBase);
     CHECK_EQ(e.reg(REG_A6XX_RB_STENCIL_INFO + 5), plan.stencilBase);
     // and through the command buffer, on the model: the fetch's descriptor and the bins judged in every tile
-    auto cb = r.queue->commandBuffer();
+    auto cb = r.gmemCommandBuffer();
     CHECK(cb->draw(fb, a, d, Bindings{}, Bindings{}));
     cb->commit();
     cb->waitUntilCompleted();
@@ -7308,7 +7408,7 @@ TEST(a_load_of_what_a_pass_in_tiles_left_undefined_loads_nothing) {
         auto frame = [&](LoadAction load) {
             RenderPass a = msPass(*ms, *msd, *out);
             a.load = load;
-            auto cb = r.queue->commandBuffer();
+            auto cb = r.gmemCommandBuffer();
             CHECK(cb->draw(p, a, wholeDraw(3), Bindings{}, Bindings{}));
             cb->commit();
             cb->waitUntilCompleted();

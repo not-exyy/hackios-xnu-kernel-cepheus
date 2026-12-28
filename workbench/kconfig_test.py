@@ -257,7 +257,16 @@ class Tree(unittest.TestCase):
             values, warnings, _ = kconfig.configuration(k, [name])
             self.assertEqual(warnings, [], name)
             on[name] = {n for n, v in values.items() if v}
-        self.assertEqual(on['hakios'], set(k.symbols), 'hakios: every symbol')
+        # WCN3990 uses Mi 9 wiring and is enabled only by the board's Bluetooth fragment.
+        self.assertEqual(set(k.symbols) - on['hakios'], {'BT_CEPHEUS'})
+        overlay = ROOT / 'devices/cepheus/nabu/cepheus-bt.config'
+        values, warnings, _ = kconfig.configuration(k, ['hakios', overlay])
+        self.assertEqual(warnings, [])
+        self.assertEqual({name for name, enabled in values.items() if enabled}, set(k.symbols))
+        self.assertNotIn('BT_CEPHEUS', on['bringup'])
+        values, warnings, _ = kconfig.configuration(k, ['bringup', overlay])
+        self.assertEqual(warnings, [])
+        self.assertTrue(values['BT_WCN_UART'] and values['BT_CEPHEUS'])
         self.assertNotIn('VIRTIO_BLK', on['phone'])
         self.assertNotIn('ADRENO_A6XX', on['qemu'])
         self.assertIn('VIRTIO_INPUT', on['qemu'])

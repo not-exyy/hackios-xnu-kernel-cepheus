@@ -2,7 +2,7 @@
  * The list of drivers itself (drivers/board/drivers.c), run as a host program with a
  * stand-in for every driver's start function that only writes its name down. What is tested: each
  * start function is called once, in the order the drivers depend on each other, on every board; and
- * a board gets the driver of the touch controller it lists, and no other (one of three).
+ * a board gets the driver of the touch controller it lists, and no other (one of four).
  *
  *   drivers_list_test SCENARIO      one scenario a process
  */
@@ -39,6 +39,20 @@ void hakios_board_init(void) { strcat(started, "hakios_board_init "); real_board
 static int failures;
 #define CHECK(cond, ...) do { if (!(cond)) { failures++; fprintf(stderr, "FAIL %s:%d: %s: ", __FILE__, __LINE__, #cond); \
 	fprintf(stderr, __VA_ARGS__); fprintf(stderr, "\n"); } } while (0)
+
+/* With all of the hardware drivers modelled, the unrequested SMEM probe must stay idle. */
+vm_offset_t
+ml_io_map_unmappable(vm_offset_t phys, vm_size_t size, unsigned int flags)
+{
+	CHECK(0, "unexpected SMEM mapping");
+	return 0;
+}
+
+void
+ml_io_unmap(vm_offset_t base, vm_size_t size)
+{
+	CHECK(0, "unexpected SMEM unmap");
+}
 
 /* each of them once, and `first' before `then' */
 static void
@@ -77,6 +91,8 @@ all_once(const char *touch)
 	CHECK(times("hakios_fts_init ") == (strcmp(touch, "hakios_fts_init ") == 0), "the FT3658U's driver: %s", started);
 	CHECK(times("hakios_goodix_init ") == (strcmp(touch, "hakios_goodix_init ") == 0), "the Goodix driver: %s", started);
 	CHECK(times("hakios_ft5x06_init ") == (strcmp(touch, "hakios_ft5x06_init ") == 0), "the FT5x06 family's driver: %s", started);
+	CHECK(times("hakios_ftm5_cepheus_probe ") == (strcmp(touch, "hakios_ftm5_cepheus_probe ") == 0), "the FTM5 probe: %s", started);
+	CHECK(times("hakios_ftm5_cepheus_init ") == (strcmp(touch, "hakios_ftm5_cepheus_init ") == 0), "the FTM5 input driver: %s", started);
 	/* what the order is for */
 	before("hakios_input_init ", "hakios_virtio_input_init ");    /* the queue before whoever feeds it */
 	before("hakios_input_init ", "hakios_buttons_init ");
@@ -100,6 +116,24 @@ all_once(const char *touch)
 }
 
 /* ---- scenarios ---------------------------------------------------------------------------------- */
+
+static void
+cepheus_touch_probe(void)
+{
+	board = "cepheus";
+	boot_args = "touchscreen=-1";
+	hakios_drivers_init();
+	all_once("hakios_ftm5_cepheus_probe ");
+}
+
+static void
+cepheus_touch_input(void)
+{
+	board = "cepheus";
+	boot_args = "touchscreen=1";
+	hakios_drivers_init();
+	all_once("hakios_ftm5_cepheus_init ");
+}
 
 static void
 board_with_ft3658u(void)
@@ -187,6 +221,7 @@ main(int argc, char **argv)
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
 		{ "board_with_ft3658u", board_with_ft3658u }, { "board_with_goodix", board_with_goodix },
 		{ "board_with_ft5x06", board_with_ft5x06 },
+		{ "cepheus_touch_probe", cepheus_touch_probe }, { "cepheus_touch_input", cepheus_touch_input },
 		{ "board_without_touch", board_without_touch }, { "board_without_touch_looked_at", board_without_touch_looked_at }, { "board_without_touch_not_asked", board_without_touch_not_asked },
 		{ "board_without_touch_turned_off", board_without_touch_turned_off },
 		{ "unknown_board", unknown_board },

@@ -51,8 +51,13 @@ def prepare(seed, output, loader, graphics):
             or loader_info['lease_seconds'] != 300 or loader_info['persist_logs']):
         raise ValueError('RX2 policy differs from the seed kit')
     if writable:
-        from ufs_var import GPT_SHA256
-        if (policy['operation'] != 'WRITE10 FUA' or policy['gpt_snapshot_sha256'] != GPT_SHA256
+        from ufs_var import GPT_SHA256, LOADER_SHA256S, DARWIN_FIRST, BLOCK
+        if (not GPT_SHA256 or policy['operation'] != 'WRITE10 FUA' or policy['gpt_snapshot_sha256'] != GPT_SHA256
+                or manifest['files']['gpt-install.bin']['sha256'] != GPT_SHA256
+                or loader_info['image_sha256'] not in LOADER_SHA256S
+                or policy['block_bytes'] != BLOCK or policy['lun'] != 0 or policy['gpt_index'] != 32
+                or policy['first_lba'] != DARWIN_FIRST + SLOT_RANGE['first'] // BLOCK
+                or policy['end_lba_exclusive'] != DARWIN_FIRST + SLOT_RANGE['end'] // BLOCK
                 or policy['slot_blocks'] * policy['block_bytes'] * 2 != SLOT_RANGE['end'] - SLOT_RANGE['first']):
             raise ValueError('RX2 archive guard differs from the verified geometry')
     image = (loader/'cepheus-ufs-loader.img').read_bytes()

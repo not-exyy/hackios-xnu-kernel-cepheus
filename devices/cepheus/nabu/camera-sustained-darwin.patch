@@ -1,0 +1,260 @@
+--- a/drivers/board/camera.c
++++ b/drivers/board/camera.c
+@@ -3840,14 +3840,177 @@
+ 		}
+ 		if (sample == 1) {
+ 			wait_ms(80);
++		}
++	}
++}
++
++/*
++ * cam=4 cam_seconds=N on cepheus. Keep the two exported slots in RWCAM001
++ * for the first and last frame. The unused page padding after their pixels
++ * holds every interval between observed WM0 completions. Rounding elapsed
++ * time before subtraction preserves the total to one quantum.
++ */
++struct sustained_timing {
++	char magic[8];                  /* RWTIME01 */
++	uint32_t done, quantum_us;
++	uint16_t interval[4096];
++};
++
++/* MiCode cam_ife_csid_core.h and cam_vfe_bus_ver2.c. Leave sticky error
++ * bits set for show_paths(). Only SOF and WM0_DONE are acknowledged. */
++static bool
++sustained_fault(void)
++{
++	return (rd(csid + CSID_CSI2_RX_IRQ_STATUS) & 0x05fff800u) ||
++	    (rd(csid + CSID_RDI0_IRQ_STATUS) & 0xe004u) ||
++	    rd(csid + CSID_CSI2_RX_ECC) || rd(csid + CSID_CSI2_RX_CRC) ||
++	    rd(ife + IFE_IRQ_STATUS1) || rd(ife + IFE_VIOLATION_STATUS) ||
++	    (rd(ife + BUS_IRQ_STATUS0) & 0x7800u) || (rd(ife + BUS_IRQ_STATUS2) & 0x40u) ||
++	    rd(ife + BUS_COMP_ERROR) || (rd(smmu_context + SMMU_CB_FSR) & SMMU_FSR_ALL) ||
++	    rd(smmu + SMMU_SGFSR);
++}
++
++static uint32_t
++sustained_capture(struct cam_header *h, uint32_t seconds, uint32_t spill)
++{
++	const uint32_t sof_bit = 1u << 27, first_addr = FRAME_ADDRESSES + CAM_HEADER_BYTES;
++	const uint32_t wire = h->width * 10 / 8 * h->height;
++	const uint64_t target = (uint64_t)seconds * 1000000;
++	struct sustained_timing *t = (struct sustained_timing *)(frames + CAM_HEADER_BYTES + 2 * h->frame_bytes);
++	uint64_t first = 0, last = 0, max_gap = 0, next_report = 10000000;
++	uint32_t done = 0, sof = 0, bad_size = 0;
++	bool final = false, complete = false;
++	const char *result = "stopped";
++
++	memcpy(t->magic, "RWTIME01", 8);
++	const uint32_t quantum = 32;
++	t->quantum_us = quantum;
++	blk_put(ife, "IFE", IFE_IRQ_CLEAR0, sof_bit, false);
++	blk_put(ife, "IFE", IFE_IRQ_GLOBAL_CLEAR, 1, false);
++	blk_put(ife, "IFE", BUS_IRQ_CLEAR1, 1, false);
++	blk_put(ife, "IFE", BUS_IRQ_GLOBAL_CLEAR, 1, false);
++	uint64_t started = now_us();
++	if (!sensor_table("on")) {
++		return 0;
++	}
++	while (!broken && !leaving) {
++		wait_ms(1);
++		if (leaving || broken) {
++			break;
++		}
++		uint32_t top = rd(ife + IFE_IRQ_STATUS0) & sof_bit;
++		uint32_t bus = rd(ife + BUS_IRQ_STATUS1) & 1;
++		uint64_t now = now_us();
++		if (now - (done ? last : started) >= 1500000 || now - started > target + 3000000) {
++			result = "timeout";
++			break;
++		}
++		if (!top && !bus) {
++			continue;
++		}
++		if (sustained_fault()) {
++			result = "hardware";
++			break;
++		}
++		if (bus) {
++			uint32_t addr = rd(ife + WM0_STATUS0);
++			blk_put(ife, "IFE", BUS_IRQ_CLEAR1, 1, false);
++			blk_put(ife, "IFE", BUS_IRQ_GLOBAL_CLEAR, 1, false);
++			if (!wait_reg(ife, BUS_IRQ_STATUS1, 1, 0, 100) || sof != done + 1) {
++				result = "completion";
++				break;
++			}
++			if (addr != first_addr + (done ? h->frame_bytes : 0)) {
++				say("camera: sustained unexpected WM0 address %#x after %u frames\n", addr, done);
++				result = "address";
++				break;
++			}
++			if (rd(csid + CSID_RDI0_BYTES_PING) != wire || (done && rd(csid + CSID_RDI0_BYTES_PONG) != wire)) {
++				bad_size++;
++				result = "size";
++				break;
++			}
++			if (!done) {
++				first = now;
++			} else {
++				if (done > sizeof(t->interval) / sizeof(t->interval[0])) {
++					result = "capacity";
++					break;
++				}
++				uint64_t gap = now - last;
++				max_gap = MAX(max_gap, gap);
++				t->interval[done - 1] = (uint16_t)(((now - first) / quantum) -
++				    ((last - first) / quantum));
++			}
++			last = now;
++			done++;
++			if (last - first >= next_report) {
++				say("camera: sustained progress done=%u elapsed_us=%llu\n", done, last - first);
++				next_report += 10000000;
++			}
++			if (final) {
++				complete = true;
++				break;
++			}
+ 		}
++		if (top) {
++			blk_put(ife, "IFE", IFE_IRQ_CLEAR0, sof_bit, false);
++			blk_put(ife, "IFE", IFE_IRQ_GLOBAL_CLEAR, 1, false);
++			if (!wait_reg(ife, IFE_IRQ_STATUS0, sof_bit, 0, 100) || sof != done) {
++				result = "sof";
++				break;
++			}
++			sof++;
++			/* As in cam=5, the address queued now takes effect at the NEXT
++			 * SOF. The increment is zero, so a delayed update stays in bounds.
++			 * Divert any frame after our last one outside the exported slots. */
++			final = done && now - first >= target;
++			blk_put(ife, "IFE", WM0_IMAGE_ADDR, final ? spill : first_addr + h->frame_bytes, false);
++			blk_put(ife, "IFE", IFE_REG_UPDATE, 0x2, false);
++		}
++		if (bus && done % 30 == 0 && (!healthy() || !cepheus_regulated(PPID_L3C, false))) {
++			result = "power";
++			break;
++		}
+ 	}
++	show_paths("after the frames");
++	show_csiphy("after the frames");
++	if (!done) {
++		s5k3t1_show_counter();
++	}
++	if (!sensor_table("off")) {
++		result = "stream-off";
++	} else if (complete) {
++		result = sustained_fault() ? "hardware" : "ok";
++	}
++	t->done = done;
++	darwin_cache_clean((vm_offset_t)t, (vm_offset_t)(t + 1));
++	uint64_t elapsed = last - first;
++	uint64_t rate = elapsed ? (done - 1) * 1000000000ull / elapsed : 0;
++	say("camera: sustained result=%s seconds=%u done=%u sof=%u first_us=%llu last_us=%llu elapsed_us=%llu "
++	    "fps_milli=%llu max_gap_us=%llu bad_size=%u\n", result, seconds, done, sof, first, last, elapsed, rate, max_gap, bad_size);
++	return !strcmp(result, "ok") ? done : 0;
+ }
+ 
+ static void
++sustained_samples(struct cam_header *h, uint32_t done)
++{
++	h->frames = 2;
++	h->last = 1;
++	for (unsigned slot = 0; slot < 2; slot++) {
++		vm_offset_t start = frames + CAM_HEADER_BYTES + slot * h->frame_bytes;
++		const uint8_t *p = (const uint8_t *)start;
++		darwin_cache_invalidate(start, start + h->frame_bytes);
++		say("camera: sustained sample slot=%u frame=%u first=%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x\n",
++		    slot, slot ? done : 1, p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9]);
++	}
++}
++
++static void
+ capture_sensor(void)
+ {
+ 	uint32_t width, height, stride, settle = 0, pattern = 0, wanted = 8, mode_n = ~0u;
++	uint32_t seconds = 0, spill = 0, completed = 0;
+ 	const struct ctab_mode *mode;
+ 	struct cam_header *h;
+ 	char res[8];
+@@ -3872,9 +4035,21 @@
+ 	height = mode->height;
+ 	stride = RAW10_STRIDE(width);
+ 	rate = (uint64_t)mode->pixel_clock * 10 / (mode->lanes ? mode->lanes : 1);
+-	/* boot-arg cam_frames=N: how many frames are taken, 1 to 300 (default 8) */
+-	(void)PE_parse_boot_argn("cam_frames", &wanted, sizeof(wanted));
+-	wanted = wanted < 1 ? 1 : wanted > 300 ? 300 : wanted;
++	(void)PE_parse_boot_argn("cam_pattern", &pattern, sizeof(pattern));
++	if (PE_parse_boot_argn("cam_seconds", &seconds, sizeof(seconds))) {
++		if (!cepheus_front() || !seconds || seconds > 120 || pattern ||
++		    PE_parse_boot_argn("cam_frames", &wanted, sizeof(wanted)) ||
++		    PE_parse_boot_argn("cam_settle", &settle, sizeof(settle)) ||
++		    mode_n != 1 || width != 2592 || height != 1940 || mode->lanes != 4 ||
++		    mode->cphy || mode->settle != 19 || mode->pixel_clock != 240000000) {
++			say("camera: cam_seconds needs 1..120 seconds and the stock S5K3T1 mode without overrides\n");
++			return;
++		}
++	} else {
++		/* boot-arg cam_frames=N: how many frames are taken, 1 to 300 (default 8) */
++		(void)PE_parse_boot_argn("cam_frames", &wanted, sizeof(wanted));
++		wanted = wanted < 1 ? 1 : wanted > 300 ? 300 : wanted;
++	}
+ 	if (!PE_parse_boot_argn("cam_settle", &settle, sizeof(settle)) || settle == 0) {
+ 		settle = mode->settle;  /* (the module file's, for this mode) */
+ 	}
+@@ -3886,11 +4061,24 @@
+ 	    mode->cphy ? "trio(s)" : "lane(s)", rate, settle);
+ 	if (!frames_alloc(width, height, stride, 1)) {
+ 		return;
++	}
++	if (seconds) {
++		/* Map a third page-aligned slot from the boot reservation for any
++		 * DMA during shutdown. loader_recording still covers only two. */
++		uint64_t end = frames_bytes + round_page((uint64_t)stride * height);
++		if (frames != keep || end > keep_bytes ||
++		    CAM_HEADER_BYTES + 2ull * stride * height + sizeof(struct sustained_timing) > frames_bytes) {
++			say("camera: insufficient RAM for sustained capture\n");
++			return;
++		}
++		spill = (uint32_t)(FRAME_ADDRESSES + frames_bytes);
++		darwin_cache_flush(frames + frames_bytes, frames + end);
++		frames_bytes = end;
+ 	}
+ 	if (!power_up() || !healthy() || !read_chip_id() || !sensor_table("init") || !sensor_table(res) || !healthy() ||
+ 	    !titan_up() || !smmu_up() || !csid_reset() ||
+ 	    !csid_config((int)hw->csiphy, mode->lanes, ctab->lane_assign & ((1u << (4 * mode->lanes)) - 1), 0, width, height,
+-	    mode->cphy != 0) || !ife_config(FRAME_ADDRESSES + CAM_HEADER_BYTES, stride * height, stride * height) ||
++	    mode->cphy != 0) || !ife_config(FRAME_ADDRESSES + CAM_HEADER_BYTES, stride * height, seconds ? 0 : stride * height) ||
+ 	    !csiphy_up(mode->lanes, mode->cphy != 0, ctab->lane_assign, settle, rate)) {
+ 		csiphy_down();
+ 		titan_down();
+@@ -3898,7 +4086,6 @@
+ 	}
+ 	show_paths("configured");
+ 	h = (struct cam_header *)frames;
+-	(void)PE_parse_boot_argn("cam_pattern", &pattern, sizeof(pattern));
+ 	/*
+ 	 * The picture's order is the one each sensor's module file gives its modes (resolutionData's
+ 	 * colorFilterArrangement, in CamX's order: 0 BGGR, 1 GBRG, 2 GRBG, 3 RGGB -- camera.qcom.so's
+@@ -3919,7 +4106,9 @@
+ 		pattern = 0;
+ 	}
+ 	h->bayer = pattern ? hw->pattern_bayer : hw->bayer;
+-	if ((pattern == 0 || sensor_table("tpgon")) && sensor_table("on") && exposure(mode)) {
++	if (seconds) {
++		completed = sustained_capture(h, seconds, spill);
++	} else if ((pattern == 0 || sensor_table("tpgon")) && sensor_table("on") && exposure(mode)) {
+ 		/* frames one after the other into the two places, the last of `wanted' kept (the first ones come before the exposure) */
+ 		for (unsigned ms = 0, done = 0; ms < 5000 && done < wanted; ms += 2) {
+ 			sensor_delay(2000);
+@@ -3953,6 +4142,9 @@
+ 	smmu_faults();
+ 	csiphy_down();
+ 	titan_down();
++	if (completed) {
++		sustained_samples(h, completed);
++	}
+ 	darwin_cache_flush(frames, frames + CAM_HEADER_BYTES + 256);
+ 	const uint8_t *p = (const uint8_t *)(frames + CAM_HEADER_BYTES);
+ 	say("camera: the frame's first bytes: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x ... (frames done: %u)\n", p[0], p[1], p[2],

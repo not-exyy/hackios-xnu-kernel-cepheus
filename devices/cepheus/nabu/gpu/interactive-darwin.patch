@@ -1,0 +1,86 @@
+--- a/drivers/board/thermal.c
++++ b/drivers/board/thermal.c
+@@ -266,6 +266,18 @@
+ static void (*gx_stop)(void);
+ bool darwin_thermal_gx_preflight(void (*stop)(void));
+ bool darwin_thermal_gx_sample(int32_t *tenths);
++bool darwin_thermal_ui_ready(void);
++
++/* The ordinary thermal worker owns this permission. No early observer,
++ * change to panel cooling, or diagnostic stop callback in interactive mode. */
++static bool gx_ui_online;
++
++bool
++darwin_thermal_ui_ready(void)
++{
++	return __atomic_load_n(&gx_ui_online, __ATOMIC_ACQUIRE) &&
++	    !__atomic_load_n(&gx_stopped, __ATOMIC_ACQUIRE);
++}
+ 
+ /* Safety stop for a bounded diagnostic. Observe the same read-only TSENS
+  * stream as thermal=1. Never select a frequency row or alter the governor. */
+@@ -299,7 +311,8 @@
+ 	if (!tenths)
+ 		return false;
+ 	*tenths = TH_NONE;
+-	if (!gx_started || !gx_stop || mode != 1 || !tsens[0] || !tsens[1] ||
++	const bool ui = darwin_thermal_ui_ready();
++	if ((!ui && (!gx_stop || !gx_started || mode != 1)) || !tsens[0] || !tsens[1] ||
+ 	    __atomic_load_n(&gx_stopped, __ATOMIC_ACQUIRE))
+ 		return false;
+ 	for (unsigned c = 0; c < 2; c++) {
+@@ -327,7 +340,8 @@
+ 		if (!valid)
+ 			return false;
+ 	}
+-	if (__atomic_load_n(&gx_stopped, __ATOMIC_ACQUIRE))
++	if (__atomic_load_n(&gx_stopped, __ATOMIC_ACQUIRE) ||
++	    (ui && !darwin_thermal_ui_ready()))
+ 		return false;
+ 	*tenths = hot;
+ 	return gx_sample_ok(hot, 0, false);
+@@ -871,9 +885,27 @@
+ void darwin_thermal_osm_restore(void) {}
+ #endif
+ 
++static bool
++gx_ui_enabled(void)
++{
++	return mode == 2 && cepheus_cooling && !gx_stop && tsens[0] && tsens[1] &&
++	    osm_arg("a640_interactive", 0) == 1;
++}
++
++static void
++gx_ui_observe(int32_t t, unsigned silent)
++{
++	/* Require a fresh, cool start after a sensor gap or overtemperature.
++	 * gx_stopped remains authoritative if quiesce races this publication. */
++	const bool ok = gx_sample_ok(t, silent, !darwin_thermal_ui_ready()) &&
++	    !__atomic_load_n(&gx_stopped, __ATOMIC_ACQUIRE);
++	__atomic_store_n(&gx_ui_online, ok, __ATOMIC_RELEASE);
++}
++
+ static void
+ th_thread(__unused void *argument, __unused wait_result_t result)
+ {
++	const bool ui_gx = gx_ui_enabled();
+ 	uint32_t looks = 0, said_step = 0;
+ 	uint64_t panel_next = 0;
+ 	bool held_for_silence = false;          /* (said once each time it begins) */
+@@ -885,6 +917,8 @@
+ 		unsigned which = 0, silent = 0;
+ 		int32_t t = read_hottest(&which, &silent);
+ 
++		if (ui_gx)
++			gx_ui_observe(t, silent);
+ 		hottest = t;
+ 		tell_look(t, which);
+ 		if (osm_active)
+@@ -1170,6 +1204,7 @@
+ darwin_thermal_quiesce(void)
+ {
+ 	__atomic_store_n(&gx_stopped, true, __ATOMIC_RELEASE);
++	__atomic_store_n(&gx_ui_online, false, __ATOMIC_RELEASE);
+ #if __has_include("a640-native/native-engine.h") || defined(DARWIN_OSM_MODEL)
+ 	darwin_thermal_osm_restore();
+ #endif

@@ -322,11 +322,22 @@ dropped(void)
 	no_write();
 }
 
+static void
+cepheus_clock(void)
+{
+	uint64_t seconds;
+	phone("cepheus");
+	CHECK(clock_model.id == 0x060, "PM8150 SID 0 RTC_RW");
+	hakios_rtc_init();
+	CHECK(rtc_seconds(&seconds) == 0 && seconds - 1234567890 <= 1, "read seconds");
+	no_write();
+}
+
 int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
-		{ "reads_the_count", reads_the_count }, { "counts_on", counts_on }, { "a_carry", a_carry }, { "no_carry", no_carry },
+		{ "cepheus_clock", cepheus_clock }, { "reads_the_count", reads_the_count }, { "counts_on", counts_on }, { "a_carry", a_carry }, { "no_carry", no_carry },
 		{ "another_wiring", another_wiring }, { "second_bus", second_bus }, { "board_without_a_clock", board_without_a_clock },
 		{ "unknown_board", unknown_board }, { "off_when_told", off_when_told }, { "stopped", stopped },
 		{ "not_the_clock", not_the_clock }, { "nobody_there", nobody_there }, { "no_channel", no_channel },

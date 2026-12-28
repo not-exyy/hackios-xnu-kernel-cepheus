@@ -13,13 +13,16 @@ import sys
 import uuid
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+import ufs_var
+
 BASE = HERE.parent/'uboot'
 UBOOT_URL = 'https://github.com/u-boot/u-boot.git'
 DARWIN_READ_ONLY = 'd5e16615851391ee471b5f7226c48e4724681dbac938d5a9b1842973b137bb92'
-DARWIN_ARCHIVE = '9ff6249631791a843a50599863507a645ff52e02d197d142852b26928ebcb1b0'
 EFI = 'lib/efi_loader/efi_disk.c'
 UFS = 'drivers/ufs/ufs-uclass.c'
 HEADER = 'include/cepheus-var-provider.h'
+PROFILE = 'include/cepheus-ufs-profile.h'
 
 
 def sha(path):
@@ -59,6 +62,7 @@ def build(dest, archive, source, profile, pins, linux):
         shutil.copyfile(dest/'out/u-boot.bin',dest/'readonly.bin')
         run('git','-C',src,'apply',HERE/'ufs-var-provider.patch')
         shutil.copyfile(HERE/'ufs-var-provider.h',src/HEADER)
+        (src/PROFILE).write_text(ufs_var.provider_header())
         make(dest, 'var-build.log', linux)
 
 
@@ -76,12 +80,14 @@ def validate(dest, archive, pins):
     policy = dict(mode='read-only')
     if archive:
         require(sha(dest/'readonly.bin') == pins['read-only'], 'Missing read-only baseline')
-        files.extend(['readonly.bin','src/'+HEADER])
-        recipes.extend(['ufs-var-provider.patch','ufs-var-provider.h','test-ufs-var-provider.py'])
-        policy = dict(mode='var_store', lun=0, gpt_index=32, block_bytes=4096,
-                      first_lba=7734784, end_lba_exclusive=8783360, slot_blocks=524288,
+        files.extend(['readonly.bin','src/'+HEADER,'src/'+PROFILE])
+        recipes.extend(['../ufs_var.py','../board.dts','ufs-var-provider.patch','ufs-var-provider.h','test-ufs-var-provider.py'])
+        policy = dict(mode='var_store', lun=0, gpt_index=32, block_bytes=ufs_var.BLOCK,
+                      first_lba=ufs_var.DARWIN_FIRST + ufs_var.FIRST // ufs_var.BLOCK,
+                      end_lba_exclusive=ufs_var.DARWIN_FIRST + ufs_var.END // ufs_var.BLOCK,
+                      slot_blocks=ufs_var.SLOT_BYTES // ufs_var.BLOCK,
                       max_transfer_blocks=1024, operation='WRITE10 FUA',
-                      gpt_snapshot_sha256='640d67e51cbedd97eecc09736d74f7d953f05c8b15a8b62cb97b19d0af32d0a1')
+                      gpt_snapshot_sha256=ufs_var.GPT_SHA256)
     test = HERE/'test-ufs-var-provider.py' if archive else BASE/'test-policy.py'
     result = subprocess.run([sys.executable,test,dest/'src'],capture_output=True,check=False)
     if result.returncode:
@@ -102,6 +108,9 @@ def main():
     parser.add_argument('--verify',action='store_true',help='check an existing provider without rebuilding')
     args = parser.parse_args()
     require(__debug__ and not os.environ.get('PYTHONOPTIMIZE'), 'Assertions must be enabled')
+    if args.archive:
+        require(ufs_var.GPT_SHA256 and ufs_var.PROVIDER_SHA256,
+                '--archive requires CEPHEUS_UFS_PROFILE with a pinned GPT and provider_sha256')
     dest = args.destination.resolve()
     manifest = dest/'manifest.json'
     linux = sys.platform.startswith('linux')
@@ -111,7 +120,9 @@ def main():
     else:
         profile = BASE/'baseline.json'
         pins = {'baseline': json.loads(profile.read_text()),
-                'read-only': DARWIN_READ_ONLY, 'var_store': DARWIN_ARCHIVE}
+                'read-only': DARWIN_READ_ONLY}
+    if args.archive:
+        pins['var_store'] = ufs_var.PROVIDER_SHA256
     if not args.verify:
         build(dest, args.archive, args.uboot_source, profile, pins, linux)
     spec, log = validate(dest, args.archive, pins)

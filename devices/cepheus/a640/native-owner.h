@@ -3,13 +3,30 @@
  */
 #include "gpu-lease.h"
 extern int hakios_ufs_read_partition(const char *, uint64_t, uint8_t *, uint64_t, uint64_t *);
-extern bool hakios_loader_stop_requested(void);
 extern void hakios_loader_request_stop(void);
 
 static volatile struct a640_gpu_lease *a640_native_lease;
 static uint64_t a640_native_generation;
 static uint32_t a640_native_sequence;
 static bool a640_native_renewing;
+
+#if CONFIG_QCOM_THERMAL
+extern bool hakios_thermal_gx_preflight(void (*stop)(void));
+#endif
+
+/* Isolated short test only. RX2 has its own hard expiry after acquisition. */
+static bool
+a640_gx_bounded(uint32_t mode, uint32_t touch, uint32_t renew, uint32_t features)
+{
+    uint32_t seconds = 0, deadline = 0, writable = 1, ufs = 0, native = 1, temp = 1;
+    PE_parse_boot_argn("thermal", &temp, sizeof(temp));
+    return mode == 7 && !touch && !renew && !features && temp == 1 &&
+        PE_parse_boot_argn("gpu_lease_secs", &deadline, sizeof(deadline)) && deadline >= 120 && deadline <= 300 &&
+        PE_parse_boot_argn("loader_return_after", &seconds, sizeof(seconds)) && seconds && seconds <= deadline - 15 &&
+        PE_parse_boot_argn("ufs", &ufs, sizeof(ufs)) && ufs == 2 &&
+        PE_parse_boot_argn("ufs_native", &native, sizeof(native)) && !native &&
+        PE_parse_boot_argn("ufs_write", &writable, sizeof(writable)) && !writable;
+}
 
 static bool
 a640_native_request(unsigned operation)
@@ -118,19 +135,42 @@ adreno640_native_run(uint32_t mode)
         printf("adreno-native: invalid mailbox or initial UFS read\n");
         return;
     }
+    uint32_t gx = 257;
+    PE_parse_boot_argn("a640_gx", &gx, sizeof(gx));
+    if (gx != 257) {
+        if (gx != 345 || !a640_gx_bounded(mode, touch, renew, p->features)) {
+            printf("adreno-native: GX profile refused (bounded read-only native CA only)\n");
+            return;
+        }
+#if CONFIG_QCOM_THERMAL
+        if (!hakios_thermal_gx_preflight(hakios_loader_request_stop)) {
+            printf("adreno-native: GX diagnostic refused by thermal preflight\n");
+            hakios_loader_request_stop();
+            return;
+        }
+#else
+        printf("adreno-native: GX diagnostic requires thermal monitoring\n");
+        return;
+#endif
+        v640_native_gx345 = true;
+    }
     a640_native_generation = p->generation;
     hakios_rpmh_lock();
-    if (touch)
+    if (touch || v640_native_gx345)
         __atomic_store_n(&a640_native_lease_reset_required, true, __ATOMIC_RELEASE);
     if (!a640_native_request(A640_LEASE_ACQUIRE)) {
-        if (touch) {
-            printf("adreno-native: ACQUIRE failed with touch enabled; retaining RPMh lock until cold reset\n");
+        if (touch || v640_native_gx345) {
+            printf("adreno-native: ACQUIRE failed with reset required; retaining RPMh lock until cold reset\n");
             adreno640_native_runtime_stop();
         }
         hakios_rpmh_unlock();
         return;
     }
     bool healthy = a640_native_request(A640_LEASE_CHECK);
+    if (v640_native_gx345 && (p->cx != 6 || p->mx != 4 || hakios_loader_stop_requested())) {
+        printf("adreno-native: GX diagnostic preflight stopped, cx=%u mx=%u\n", p->cx, p->mx);
+        adreno640_native_runtime_stop();
+    }
     bool completed = mode == 1;
     if (mode >= 2 && healthy) {
         completed = adreno640_native_engine();
@@ -142,6 +182,8 @@ adreno640_native_run(uint32_t mode)
     } else if (mode == 1 && healthy) {
         healthy = a640_native_request(A640_LEASE_RELEASE) && healthy;
     }
+    if (v640_native_gx345 && (p->cx != 6 || p->mx != 4 || hakios_loader_stop_requested()))
+        healthy = false;
     healthy = a640_native_ufs(after) && !memcmp(before, after, sizeof(before)) && healthy;
     printf("adreno-native: mode=%u ufs-and-owner-verified=%u sha256=", mode, (unsigned)healthy);
     for (unsigned i = 0; i < sizeof(before); ++i)
@@ -157,8 +199,8 @@ adreno640_native_run(uint32_t mode)
         hakios_rpmh_unlock();
         return;
     }
-    if (touch) {
-        printf("adreno-native: retained touch diagnostic failed; RPMh lock retained until cold reset\n");
+    if (touch || v640_native_gx345) {
+        printf("adreno-native: retained diagnostic failed; RPMh lock retained until cold reset\n");
         adreno640_native_runtime_stop();
     }
     if (mode >= 2 || (!healthy && p->held)) {

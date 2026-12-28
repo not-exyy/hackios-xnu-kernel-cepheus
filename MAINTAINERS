@@ -66,6 +66,8 @@ K:	battery-uefi; battery=
 
 BLUETOOTH
 F:	drivers/board/bt_uart.c
+F:	drivers/board/bt_cepheus.h
+F:	drivers/board/bt_qca_cepheus.h
 F:	drivers/board/bt_host.c
 F:	drivers/board/bt_wcn6750.c
 F:	drivers/board/bt_wcn6750_qca.h
@@ -75,6 +77,7 @@ F:	drivers/board/bt_queue.h
 F:	drivers/iokit/BoardBluetooth.cpp
 F:	include/board/bt.h
 T:	workbench/bt_uart_test.c
+T:	workbench/cepheus_bt_test.c
 T:	workbench/bt_hci_test.c
 T:	workbench/bt_qca_test.c
 T:	workbench/bt_queue_test.c
@@ -159,6 +162,8 @@ T:	workbench/init_test.c
 T:	workbench/backboard_input_test.c
 T:	workbench/backboard_input16_test.c
 T:	workbench/springboard_remote_test.c
+T:	workbench/cepheus_app_close_shape_test.c
+T:	workbench/cepheus_widget_retry_test.m (macOS, Foundation)
 D:	darwin/README.md
 D:	Documentation/darwin26-boot.md
 D:	Documentation/darwin27-ubuntu.ru.md

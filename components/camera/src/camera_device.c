@@ -1,6 +1,6 @@
 /*
- * The phone's cameras as Darwin's capture stack wants them: a FigCaptureDevice with two FigCaptureStreams,
- * the wide camera as the back camera and the front one as the front camera, made for mediaserverd's
+ * The phone's cameras as Darwin's capture stack wants them: a FigCaptureDevice with a FigCaptureStream
+ * per camera (wide, front, and on Mi 9 also ultra wide), made for mediaserverd's
  * BWFigCaptureDeviceVendor in place of the device Apple's H10ISP.mediacapture makes of the iPhone's ISP
  * (part of libhakios-media.dylib; inject_media.c gives the vendor our device's create function when
  * the kernel has a camera: cam=5).
@@ -49,6 +49,16 @@
 #include <time.h>
 #include <unistd.h>
 #include "camera_isp.h"
+#include "camera_cepheus.h"
+
+#if defined(HAKIOS_CEPHEUS_PROFILE) && !defined(HAKIOS_IOS27)
+#error "The Mi 9 camera requires its 24B156 capture profile"
+#endif
+
+#if (defined(HAKIOS_CEPHEUS_LIMIT_RENDER) || defined(HAKIOS_CEPHEUS_AVC_AUTO)) && \
+    defined(HAKIOS_CEPHEUS_VIDEO) && defined(HAKIOS_CEPHEUS_REAR)
+#define CEPHEUS_RENDER_PAIR 1
+#endif
 
 void hakios_camera_say(const char *format, ...) __attribute__((format(printf, 1, 2)));
 
@@ -66,6 +76,15 @@ hakios_camera_say(const char *format, ...)
 		n = sizeof(line) - 2;
 	}
 	line[n++] = '\n';
+#ifdef HAKIOS_CEPHEUS_CAMERA
+	/* In the 24B156 System the daemon's stderr never reaches the RX2 log. */
+	int console = open("/dev/console", O_WRONLY | O_NOCTTY);
+	if (console >= 0) {
+		write(console, line, (size_t)n);
+		close(console);
+		return;
+	}
+#endif
 	write(2, line, (size_t)n);
 }
 #define say hakios_camera_say
@@ -117,6 +136,9 @@ static CMBaseClassID (*device_class_id)(void);
 static CMBaseClassID (*stream_class_id)(void);
 static CFStringRef port_back;           /* kFigCapturePortType_BackFacingCamera */
 static CFStringRef port_front;          /* kFigCapturePortType_FrontFacingCamera */
+#ifdef HAKIOS_CEPHEUS_REAR_PAIR
+static CFStringRef port_ultra;
+#endif
 
 /*
  * The frames' metadata: what H10ISP's stream attaches to every frame (a dictionary under
@@ -164,6 +186,14 @@ find_functions(void)
 	port_back = port != NULL ? *port : NULL;
 	port = dlsym(RTLD_DEFAULT, "kFigCapturePortType_FrontFacingCamera");
 	port_front = port != NULL ? *port : NULL;
+#ifdef HAKIOS_CEPHEUS_REAR_PAIR
+	port = dlsym(RTLD_DEFAULT, "kFigCapturePortType_BackFacingSuperWideCamera");
+	if (!port || !*port) {
+		say("cepheus: CMCapture has no ultra wide port");
+		return false;
+	}
+	port_ultra = *port;
+#endif
 	port = dlsym(RTLD_DEFAULT, "kFigCaptureSampleBufferAttachmentKey_MetadataDictionary");
 	md_attachment = port != NULL ? *port : NULL;
 	for (int i = 0; i < MD_KEYS; i++) {
@@ -433,6 +463,7 @@ format(const struct fmt *spec, bool binned, double fov)
 struct output {
 	const char *    name;
 	CFDictionaryRef config;                 /* from VideoOutputConfigurations */
+	uint64_t generation;                    /* protected by stream.lock across lens changes */
 	bool            enabled;
 	void *          handler;                /* a block: ^(CVPixelBufferRef, CMTime) */
 	bool            said_shape;
@@ -459,8 +490,10 @@ static const char *const output_names[OUTPUTS] = { "PrimaryScaler", "SecondarySc
  * start with its own sensor's (see worker()).
  */
 
+enum camera_port { WIDE, FRONT, ULTRA_WIDE };
+
 static const struct camera {
-	bool            front;          /* the front camera (else the back one) */
+	enum camera_port port;
 	const char      *name, *unique_id;
 	double          focal_length, f_number, pixel_size, fov;
 	struct fmt      formats[FORMATS];       /* those there are (width 0 after the last) */
@@ -480,35 +513,105 @@ static const struct camera {
 	 * (28.11). 0: 1.
 	 */
 	double          base_zoom;
-} cameras[2] = {
+} cameras[] = {
 #ifdef HAKIOS_IOS27
 	/*
 	 * Darwin 26/27: the identity is an iPhone 11 (iPhone12,1), so the formats are N104's, from
 	 * CMCapture.framework/N104/AVCaptureSession.plist: "Photo", "Video-FullSensor-FES-30" (1080p and 720p at
 	 * 30 and the High preset), "Video-60" (back) or "Video-30" (front: UHD). None of D22's would match.
 	 */
-	{ false, "Back Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:0", 4.25, 1.8, 1.4, 68.0,
+	{ WIDE, "Back Camera", N104_WIDE_ID, 4.25, 1.8, 1.4, 68.0,
 	  { { 4224, 3168, 60, true, 0, 0, 4032, 3024 }, { 4224, 3168, 30, true, 2304, 1728, 4224, 2376 },
 	    { 4224, 2384, 60, true, 0, 0, 4224, 2376 } }, 0x0503, 2.0 },  /* N104's DefaultSensorIDs; the ultra-wide's 0.5x */
-	{ true, "Front Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:1", 2.71, 2.2, 1.0, 70.0,
+	{ FRONT, "Front Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:1", 2.71, 2.2, 1.0, 70.0,
 	  { { 4032, 3024, 30, true, 0, 0, 4032, 3024 }, { 4032, 3024, 30, true, 2112, 1584, 4032, 2268 },
 	    { 4032, 2272, 30, true, 0, 0, 4032, 2268 } }, 0x0514, 1.0 },
+#ifdef HAKIOS_CEPHEUS_REAR_PAIR
+	/* N104 inherits the wide formats, overriding Photo and FullSensor-FES-30.
+	 * kFigCaptureVideoSourceUniqueID_BackSuperWide is :5 in 24B156. */
+	{ ULTRA_WIDE, "Back Ultra Wide Camera", N104_ULTRA_ID, 1.54, 2.4, 1.0, 107.0,
+	  { { 4224, 3024, 30, true, 0, 0, 4032, 3024 }, { 4224, 3024, 30, true, 2304, 1648, 4224, 2376 },
+	    { 4224, 2384, 60, true, 0, 0, 4224, 2376 } }, 0x0372, 1.0 },
+#endif
 #else
-	{ false, "Back Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:0", 4.0, 1.8, 1.22, 65.0,
+	{ WIDE, "Back Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:0", 4.0, 1.8, 1.22, 65.0,
 	  { { 4032, 3024, 30 }, { 4224, 2376, 60 } } },        /* "Photo", "Video-60" */
-	{ true, "Front Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:1", 2.87, 2.2, 1.0, 70.0,
+	{ FRONT, "Front Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:1", 2.87, 2.2, 1.0, 70.0,
 	  { { 3088, 2320, 30 }, { 3840, 2160, 30 } } },        /* "Photo", "Video-30" */
 #endif
 };
+enum { CAMERAS = sizeof(cameras) / sizeof(cameras[0]) };
 
+#ifdef HAKIOS_CEPHEUS_REAR
+/* The order in the Mi 9 device tree is independent of the N104 port IDs.
+ * The diagnostic build uses Camera's default rear port for an IMX481-only
+ * test even on a system where the native lens picker is unavailable. */
+#ifdef HAKIOS_CEPHEUS_VIDEO
+static unsigned stream_cores;
+
+unsigned
+cepheus_active_avc_cores(void)
+{
+	return __atomic_load_n(&stream_cores, __ATOMIC_ACQUIRE);
+}
+#endif
+static const struct cepheus_sensor {
+	uint32_t index;
+	const char *chip;
+} cepheus_sensors[] = {
+	[FRONT] = { CEPHEUS_FRONT, "S5K3T1" },
+#ifdef HAKIOS_CEPHEUS_FORCE_ULTRA
+	[WIDE] = { CEPHEUS_ULTRA, "IMX481" },
+#else
+	[WIDE] = { CEPHEUS_WIDE, "IMX586" },
+	[ULTRA_WIDE] = { CEPHEUS_ULTRA, "IMX481" },
+#endif
+};
+
+static bool
+cepheus_selected(const struct cepheus_sensor *sensor, const struct hakios_camera_frame *f)
+{
+	return !memcmp(f->magic, HAKIOS_CAMERA_MAGIC, sizeof(f->magic)) &&
+	    f->darwin_front == CEPHEUS_FRONT && f->darwin_back == CEPHEUS_WIDE &&
+	    f->sensor == sensor->index && !strncmp(f->chip, sensor->chip, sizeof(f->chip));
+}
+#else
 /* the kernel's sensor whose frames a camera shows: the board's; a phone with no front camera gives the back one's */
 static uint32_t
 sensor_of(const struct camera *camera, const struct hakios_camera_frame *head)
 {
-	return camera->front && head->darwin_front != HAKIOS_CAMERA_NONE ? head->darwin_front : head->darwin_back;
+	return camera->port == FRONT && head->darwin_front != HAKIOS_CAMERA_NONE ? head->darwin_front : head->darwin_back;
 }
+#endif
+
+#ifdef HAKIOS_CEPHEUS_PROFILE
+/* The worker owns these bytes until it exits. No IOSurface is read back or kept locked across a callback. */
+#define VIDEO_WIDTH 1920
+#define VIDEO_HEIGHT 1080
+struct video_frame {
+#ifdef CEPHEUS_RENDER_PAIR
+	uint64_t paired_wall, paired_cpu_ns;
+	unsigned paired_frames, paired_strips, caller_strips, split_frames;
+#endif
+#ifdef HAKIOS_CEPHEUS_VIDEO
+	uint8_t *history;
+	uint64_t last_sequence;
+#endif
+	uint8_t *pixels;
+	uint32_t width, height;         /* width zero until this frame's PrimaryScaler has finished */
+};
+#endif
 
 struct stream {
+#ifdef HAKIOS_CEPHEUS_VIDEO
+	bool recording;
+#endif
+#ifdef HAKIOS_CEPHEUS_GEOMETRY
+	unsigned calibration_frames;
+#endif
+#ifdef HAKIOS_CEPHEUS_PROFILE
+	struct video_frame video;
+#endif
 	CFArrayRef      formats;
 	CFDictionaryRef supported;
 	CFDictionaryRef colour_info;    /* from VideoOutputsColorInfo */
@@ -554,6 +657,28 @@ output_index(CFStringRef name)
 	return -1;
 }
 
+#ifdef HAKIOS_CEPHEUS_REAR_PAIR
+/* Keep diagnostics bounded when CMCapture retries the same configuration. */
+/* Same time domain as touch_lat in board/input.c. */
+static void
+lens_time(const struct stream *s, const char *event)
+{
+	mach_timebase_info_data_t tb;
+	mach_timebase_info(&tb);
+	uint64_t us = mach_absolute_time() * tb.numer / tb.denom / 1000;
+	say("cepheus: lens sensor=%u event=%s us=%llu",
+	    cepheus_sensors[s->camera->port].index, event, (unsigned long long)us);
+}
+
+static void
+trace_ultra_property(struct stream *s, CFStringRef key, bool writing)
+{
+	static unsigned count;
+	if (s->camera->port == ULTRA_WIDE && __atomic_fetch_add(&count, 1, __ATOMIC_RELAXED) < 112)
+		say_value(writing ? "cepheus: ultra set" : "cepheus: ultra get", key, NULL);
+}
+#endif
+
 static OSStatus
 stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocator, void *out)
 {
@@ -561,6 +686,9 @@ stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
 	CFTypeRef value = NULL;
 
 	(void)allocator;
+#ifdef HAKIOS_CEPHEUS_REAR_PAIR
+	trace_ultra_property(s, key, false);
+#endif
 	if (key_is(key, "PortType")) {
 		value = CFRetain(s->port);
 	} else if (key_is(key, "ModuleInfo") && s->camera->module_sensor_id != 0) {
@@ -575,7 +703,7 @@ stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
 		 * (a fixed focus) on the front one.
 		 */
 		put(info, "ModuleLensID", number_i(1));
-		put(info, "ModuleActuatorID", number_i(port_front != NULL && CFEqual(s->port, port_front) ? 0 : 1));
+		put(info, "ModuleActuatorID", number_i(s->camera->port == WIDE ? 1 : 0));
 		put(info, "ModuleIntegratorID", number_i(1));
 		value = info;
 	} else if (key_is(key, "UniqueID") || key_is(key, "ModelID")) {
@@ -754,11 +882,42 @@ af_window(struct stream *s, CFTypeRef value)
 	s->af_window[3] = (float)(y0 + height);
 }
 
+#ifdef HAKIOS_CEPHEUS_VIDEO
+/* A graph teardown or a failed reader can end a movie without a final
+ * property write. Only the stream that was recording may close Venus. */
+static void
+stream_recording(struct stream *s, bool active)
+{
+#ifdef HAKIOS_CEPHEUS_VENUS_APP
+	bool prior = __atomic_exchange_n(&s->recording, active, __ATOMIC_ACQ_REL);
+	if (prior && !active) cepheus_venus_recording_stopped();
+#else
+	__atomic_store_n(&s->recording, active, __ATOMIC_RELEASE);
+#endif
+}
+#endif
+
 static OSStatus
 stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 {
 	struct stream *s = stream_of(o);
 
+#ifdef HAKIOS_CEPHEUS_PROFILE
+#ifdef HAKIOS_CEPHEUS_REAR_PAIR
+	trace_ultra_property(s, key, true);
+#endif
+	/* Report both edges. say_once() would hide the end of the recording. */
+	if (key_is(key, "VideoRecordingInProgress")) {
+#ifdef HAKIOS_CEPHEUS_VIDEO
+		stream_recording(s, value == kCFBooleanTrue);
+#endif
+#ifdef HAKIOS_CEPHEUS_GEOMETRY
+		if (value == kCFBooleanTrue) __atomic_store_n(&s->calibration_frames, 72, __ATOMIC_RELEASE);
+#endif
+		say_value("stream: movie", key, value);
+		return 0;
+	}
+#endif
 	if (key_is(key, "FormatIndex")) {
 		int64_t i = 0;
 
@@ -828,6 +987,7 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 			}
 			out = &s->out[k];
 			if (configs) {
+				if (out->config != values[i]) out->generation++;
 				if (out->config != NULL) {
 					CFRelease(out->config);
 				}
@@ -846,10 +1006,22 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 				CFTypeRef h = CFGetTypeID(values[i]) == CFDictionaryGetTypeID() ?
 				    CFDictionaryGetValue(values[i], CFSTR("PixelBufferHandler")) : NULL;
 
+				/* On a Photo -> Video graph change CMCapture sends
+				 * PixelBufferHandler = kCFNull to detach this output.
+				 * A block is not a CF collection. Compare the singleton
+				 * before retaining or invoking a new callback. */
+				if (h == kCFNull) {
+#ifdef HAKIOS_CEPHEUS_PROFILE
+					say("stream: movie cleared %s PixelBufferHandler", out->name);
+#endif
+					h = NULL;
+				}
+				void *next = h != NULL ? (void *)CFRetain(h) : NULL;
+				if (out->handler != next) out->generation++;
 				if (out->handler != NULL) {
 					CFRelease(out->handler);
 				}
-				out->handler = h != NULL ? (void *)CFRetain(h) : NULL;
+				out->handler = next;
 			}
 		}
 		free(keys);
@@ -935,6 +1107,28 @@ torch_set(struct stream *s, CFTypeRef value)
 
 /* ---- the frames ------------------------------------------------------------------------------------- */
 
+#ifdef HAKIOS_CEPHEUS_GEOMETRY
+/* A 256 px square with a T and an upper-left dot in portrait coordinates.
+ * Overlay before the preview and movie paths split, only in a calibration kit. */
+static void
+calibration_target(CVPixelBufferRef pb)
+{
+	uint8_t *base = CVPixelBufferGetBaseAddressOfPlane(pb, 0);
+	size_t stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
+	for (int y = 0; y < 256; y++) {
+		uint8_t *line = base + (232 + y) * stride + 512;
+		for (int x = 0; x < 256; x++) {
+			int u = 255 - y, v = x;
+			bool border = u < 8 || v < 8 || u >= 248 || v >= 248;
+			bool top = u >= 66 && u < 190 && v >= 48 && v < 72;
+			bool stem = u >= 116 && u < 140 && v >= 72 && v < 208;
+			bool dot = u >= 24 && u < 48 && v >= 24 && v < 48;
+			line[x] = border || top || stem || dot ? 235 : 16;
+		}
+	}
+}
+#endif
+
 struct render_job {
 	const struct isp *isp;
 	const struct hakios_camera_frame *f;
@@ -945,7 +1139,100 @@ struct render_job {
 	volatile uint32_t done;         /* pieces finished (see the wait after dispatch_apply_f) */
 	volatile uint64_t busy;         /* the pieces' time, summed (against the job's own: how many cores it had) */
 	volatile uint64_t cpu_ns;       /* ...and the processor time they had (the rest of `busy' was waiting for a core) */
+#ifdef HAKIOS_CEPHEUS_PROFILE
+	struct video_frame *video;
+	bool secondary;
+#endif
 };
+
+#ifdef HAKIOS_CEPHEUS_PROFILE
+/* Both video outputs see the same crop. Keep the ISP result in ordinary RAM and resample only
+ * the preview, independently for Y and interleaved CbCr. Use the usual ISP for all other requests. */
+static void
+video_prepare(struct render_job *j, struct stream *s, struct output *out)
+{
+	struct video_frame *v = &s->video;
+	struct output *preview = &s->out[1];
+
+	if (j->format != PF_420V || j->width > VIDEO_WIDTH || j->height > VIDEO_HEIGHT ||
+	    (j->width | j->height) & 1 || j->width * 9 != j->height * 16 || j->height < 16) {
+		return;
+	}
+	if (out == &s->out[0] && preview->enabled && preview->config != NULL && preview->handler != NULL) {
+		if (v->pixels == NULL) {
+			v->pixels = malloc(VIDEO_WIDTH * VIDEO_HEIGHT * 3 / 2);
+		}
+		if (v->pixels != NULL) {
+			j->video = v;
+		}
+	} else if (out == preview && v->width != 0) {
+		j->video = v;
+		j->secondary = true;
+		if (out->delivered == 0) {
+			say("cepheus: SecondaryScaler %ux%u from PrimaryScaler %ux%u 420v", j->width, j->height, v->width, v->height);
+		}
+	}
+}
+
+/* Pixel centres in 1/256ths, clamped to the source. At the far edge use the last pair with weight 256. */
+static inline uint32_t
+video_coord(uint32_t x, uint32_t src, uint32_t dst)
+{
+	uint32_t p = ((2 * x + 1) * src * 128) / dst;
+	return p <= 128 ? 0 : p - 128 > (src - 1) * 256 ? (src - 1) * 256 : p - 128;
+}
+
+static void
+video_plane(const uint8_t *src, uint32_t sw, uint32_t sh, uint8_t *dst, size_t stride,
+    uint32_t dw, uint32_t dh, uint32_t first, uint32_t end, uint32_t channels)
+{
+	uint8_t line[VIDEO_WIDTH];
+	uint16_t offset[VIDEO_WIDTH], weight[VIDEO_WIDTH];
+
+	if (sw == dw && sh == dh) {
+		for (uint32_t y = first; y < end; y++) {
+			memcpy(dst + y * stride, src + y * sw * channels, sw * channels);
+		}
+		return;
+	}
+	for (uint32_t x = 0; x < dw; x++) {
+		uint32_t p = video_coord(x, sw, dw), i = p / 256 < sw - 1 ? p / 256 : sw - 2;
+		offset[x] = (uint16_t)(i * channels);
+		weight[x] = (uint16_t)(p - i * 256);
+	}
+	for (uint32_t y = first; y < end; y++) {
+		uint32_t p = video_coord(y, sh, dh), i = p / 256 < sh - 1 ? p / 256 : sh - 2, fy = p - i * 256;
+		const uint8_t *a = src + i * sw * channels, *b = a + sw * channels;
+
+		for (uint32_t x = 0; x < dw; x++) {
+			uint32_t fx = weight[x];
+			for (uint32_t c = 0; c < channels; c++) {
+				uint32_t k = offset[x] + c;
+				uint32_t top = a[k] * (256 - fx) + a[k + channels] * fx;
+				uint32_t bottom = b[k] * (256 - fx) + b[k + channels] * fx;
+				line[x * channels + c] = (uint8_t)((top * (256 - fy) + bottom * fy + 32768) >> 16);
+			}
+		}
+		/* Avoid byte stores into the graph's GPU-backed IOSurface. */
+		memcpy(dst + y * stride, line, dw * channels);
+	}
+}
+
+static void
+video_piece(struct render_job *j, uint32_t first, uint32_t end)
+{
+	uint32_t w = j->secondary ? j->video->width : j->width, h = j->secondary ? j->video->height : j->height;
+	uint8_t *y = j->video->pixels, *uv = y + w * h;
+
+	if (!j->secondary) {
+		isp_render_nv12(j->isp, j->f, j->raw, y, w, uv, w, w, h, first, end, true);
+	}
+	video_plane(y, w, h, CVPixelBufferGetBaseAddressOfPlane(j->pb, 0), CVPixelBufferGetBytesPerRowOfPlane(j->pb, 0),
+	    j->width, j->height, first, end, 1);
+	video_plane(uv, w / 2, h / 2, CVPixelBufferGetBaseAddressOfPlane(j->pb, 1), CVPixelBufferGetBytesPerRowOfPlane(j->pb, 1),
+	    j->width / 2, j->height / 2, first / 2, end / 2, 2);
+}
+#endif
 
 static uint64_t render_wall, render_busy, render_cpu_ns;   /* (the moving picture's jobs since the last "timing:" line) */
 
@@ -958,6 +1245,11 @@ render_piece(void *context, size_t i)
 
 	first &= ~1u;
 	end = i + 1 == j->pieces ? j->height : end & ~1u;
+#ifdef HAKIOS_CEPHEUS_PROFILE
+	if (j->video != NULL) {
+		video_piece(j, first, end > j->height ? j->height : end);
+	} else
+#endif
 	if (j->format == PF_BGRA) {
 		isp_render_bgra(j->isp, j->f, j->raw, CVPixelBufferGetBaseAddress(j->pb), CVPixelBufferGetBytesPerRow(j->pb), j->width,
 		    j->height, first, end);
@@ -975,8 +1267,52 @@ render_piece(void *context, size_t i)
 	__atomic_fetch_add(&j->done, 1, __ATOMIC_RELEASE);
 }
 
+#ifdef CEPHEUS_RENDER_PAIR
+/* The two synchronous apply iterations share the original even-row strips.
+ * A late participant may find all the work done. Neither iteration keeps
+ * the job or its pixel buffer beyond dispatch_apply_f. */
+struct render_pair {
+	struct render_job *job;
+	pthread_t caller;
+	uint32_t next;
+	unsigned strips[2], caller_strips[2];
+};
+
+static void
+render_strips(void *context, size_t worker)
+{
+	struct render_pair *p = context;
+	unsigned strips = 0;
+
+	for (;;) {
+		uint32_t i = __atomic_fetch_add(&p->next, 1, __ATOMIC_RELAXED);
+		if (i >= p->job->pieces) break;
+		render_piece(p->job, i);
+		strips++;
+	}
+	p->strips[worker] = strips;
+	p->caller_strips[worker] = pthread_equal(pthread_self(), p->caller) ? strips : 0;
+}
+
+static void
+render_recording(struct video_frame *v, struct render_job *job)
+{
+	struct render_pair pair = { .job = job, .caller = pthread_self() };
+	uint64_t start = mach_absolute_time();
+	dispatch_apply_f(2, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), &pair, render_strips);
+	/* Unlike the sum of strip durations, thread CPU excludes descheduled time.
+	 * Accumulate only the rear recording jobs, on the camera worker. */
+	v->paired_wall += mach_absolute_time() - start;
+	v->paired_cpu_ns += __atomic_load_n(&job->cpu_ns, __ATOMIC_RELAXED);
+	v->paired_frames++;
+	v->paired_strips += pair.strips[0] + pair.strips[1];
+	v->caller_strips += pair.caller_strips[0] + pair.caller_strips[1];
+	v->split_frames += pair.strips[0] && pair.strips[1];
+}
+#endif
+
 static CVPixelBufferRef
-output_buffer(struct output *out)
+output_buffer(struct stream *s, struct output *out)
 {
 	CVPixelBufferPoolRef pool = NULL;
 	CVPixelBufferRef pb = NULL;
@@ -1000,6 +1336,32 @@ output_buffer(struct output *out)
 		}
 		return NULL;
 	}
+#if defined(HAKIOS_CEPHEUS_VIDEO) && defined(HAKIOS_CEPHEUS_PROFILE)
+	/* Bound the primary queue while recording. A slow software encoder
+	 * otherwise retains seconds of IOSurfaces and times out on stop.
+	 * Do not block the camera lock, recycle HELD or rewrite timestamps. */
+	if (out == &s->out[0] && __atomic_load_n(&s->recording, __ATOMIC_ACQUIRE)) {
+		static CFDictionaryRef limits;
+		static dispatch_once_t once;
+		dispatch_once(&once, ^{
+			CFNumberRef n = number_i(16);
+			if (!n) return;
+			const void *key = kCVPixelBufferPoolAllocationThresholdKey, *value = n;
+			limits = CFDictionaryCreate(NULL, &key, &value, 1, &kCFTypeDictionaryKeyCallBacks,
+			    &kCFTypeDictionaryValueCallBacks);
+			CFRelease(n);
+		});
+		if (!limits) return NULL;
+		CVReturn rc = CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(NULL, pool, limits, &pb);
+		if (rc == kCVReturnSuccess) return pb;
+		if (out->refused++ % 120 == 0) {
+			say("cepheus: movie pool status=%d skipped=%llu", (int)rc, (unsigned long long)out->refused);
+		}
+		return NULL;
+	}
+#else
+	(void)s;
+#endif
 	for (unsigned i = 0; CVPixelBufferPoolCreatePixelBuffer(NULL, pool, &pb) != kCVReturnSuccess && i < HELD; i++) {
 		/* a pool that will not grow that far: the oldest picture kept is the one to have */
 		unsigned oldest = (out->held_next + i) % HELD;
@@ -1114,7 +1476,7 @@ planes_drawable(CVPixelBufferRef pb, uint32_t pf, uint32_t width, uint32_t heigh
 /* True: a picture went to the output (no buffer free, or one of a shape this does not draw: false) */
 static bool
 deliver(struct stream *s, struct output *out, const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw,
-    CFDictionaryRef metadata, pthread_mutex_t *lock, dispatch_qos_class_t qos)
+    CFDictionaryRef metadata, pthread_mutex_t *lock, uint64_t generation, dispatch_qos_class_t qos)
 {
 	CVPixelBufferRef pb = NULL;
 	uint32_t pf, width, height;
@@ -1125,10 +1487,10 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 	 */
 	if (lock != NULL) {
 		pthread_mutex_lock(lock);
-		pb = s->graph_running && out->handler != NULL && out->config != NULL ? output_buffer(out) : NULL;
+		pb = s->graph_running && generation == out->generation && out->handler != NULL && out->config != NULL ? output_buffer(s, out) : NULL;
 		pthread_mutex_unlock(lock);
 	} else {
-		pb = output_buffer(out);
+		pb = output_buffer(s, out);
 	}
 	if (pb == NULL) {
 		return false;
@@ -1165,10 +1527,50 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 		return false;
 	}
 
+#if defined(HAKIOS_CEPHEUS_VIDEO) && defined(HAKIOS_CEPHEUS_PROFILE)
+	struct isp filtered;
+#endif
 	struct render_job job = { isp, f, raw, pb, pf, width, height, 8, strcmp(out->name, "StillImage") == 0 && pf != PF_BGRA };
 	uint64_t began = mach_absolute_time();
 
-	dispatch_apply_f(job.pieces, dispatch_get_global_queue(qos, 0), &job, render_piece);
+#ifdef HAKIOS_CEPHEUS_PROFILE
+	if (lock == NULL) {
+#ifdef HAKIOS_CEPHEUS_VIDEO
+		/* Short strips let a free core take another while the software AVC encoder is busy. */
+		if (pf == PF_420V && width == 1280 && height == 720 && !job.still) job.pieces = 16;
+		if (out == &s->out[0]) {
+			struct video_frame *v = &s->video;
+			uint64_t last = v->last_sequence;
+			v->last_sequence = 0;
+			if (pf == PF_420V && width == 1280 && height == 720 && cepheus_video_frame(f) &&
+			    isp->digital >= 2 && !isp->lsc.on && !isp->tuning && isp->zoom == 1) {
+				if (!v->history) {
+					v->history = calloc(1, 1280 * 720 * 3 / 2);
+					if (v->history) say("cepheus: high-gain video temporal filter active");
+				}
+				if (v->history) {
+					filtered = *isp;
+					filtered.video_history = v->history;
+					filtered.history_valid = last && f->sequence > last && f->sequence - last <= 3;
+					job.isp = &filtered;
+					v->last_sequence = f->sequence;
+				}
+			}
+		}
+#endif
+		video_prepare(&job, s, out);
+	}
+#endif
+#ifdef CEPHEUS_RENDER_PAIR
+	if (lock == NULL && out == &s->out[0] && pf == PF_420V && width == 1280 && height == 720 &&
+	    s->camera->port != FRONT && cepheus_avc_cores(f->sensor) == 5 &&
+	    __atomic_load_n(&s->recording, __ATOMIC_ACQUIRE) && cepheus_video_frame(f)) {
+		render_recording(&s->video, &job);
+	} else
+#endif
+	{
+		dispatch_apply_f(job.pieces, dispatch_get_global_queue(qos, 0), &job, render_piece);
+	}
 	/*
 	 * Under iOS 27 here the preview showed the picture in bands, the rest of each frame black, at 6.5 frames a second;
 	 * with one piece the whole picture, at 0.9. The pieces now count themselves, each with a release as it ends and
@@ -1187,6 +1589,12 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 		}
 		usleep(200);
 	}
+#ifdef HAKIOS_CEPHEUS_PROFILE
+	if (job.video != NULL && !job.secondary && __atomic_load_n(&job.done, __ATOMIC_ACQUIRE) == job.pieces) {
+		job.video->width = width;
+		job.video->height = height;
+	}
+#endif
 	if (!job.still) {
 		render_wall += mach_absolute_time() - began;
 		render_busy += __atomic_load_n(&job.busy, __ATOMIC_RELAXED);
@@ -1201,6 +1609,14 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 		say("%s: %ux%u made of every pixel in %.0f ms", out->name, width, height,
 		    (double)(mach_absolute_time() - began) * tb.numer / tb.denom / 1e6);
 	}
+#ifdef HAKIOS_CEPHEUS_GEOMETRY
+	if (out == &s->out[0] && pf == PF_420V && width == 1280 && height == 720 &&
+	    __atomic_load_n(&s->calibration_frames, __ATOMIC_ACQUIRE)) {
+		calibration_target(pb);
+		if (__atomic_sub_fetch(&s->calibration_frames, 1, __ATOMIC_RELEASE) == 0)
+			say("cepheus: geometry target finished");
+	}
+#endif
 	CVPixelBufferUnlockBaseAddress(pb, 0);
 	CVBufferSetAttachment(pb, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_601_4, kCVAttachmentMode_ShouldPropagate);
 	CVBufferSetAttachment(pb, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
@@ -1218,9 +1634,12 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 
 	if (lock != NULL) {
 		pthread_mutex_lock(lock);
-		if (s->graph_running && out->handler != NULL) {
-			((pixel_buffer_handler)out->handler)(pb, pts);
+		if (!s->graph_running || generation != out->generation || out->handler == NULL) {
+			pthread_mutex_unlock(lock);
+			CVPixelBufferRelease(pb);
+			return false;
 		}
+		((pixel_buffer_handler)out->handler)(pb, pts);
 		pthread_mutex_unlock(lock);
 	} else {
 		((pixel_buffer_handler)out->handler)(pb, pts);
@@ -1240,6 +1659,10 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 		out->held_next = (out->held_next + 1) % HELD;
 	} else {
 		CVPixelBufferRelease(pb);
+#ifdef HAKIOS_CEPHEUS_REAR
+		say("cepheus: still delivered chip=%.12s sensor=%u seq=%llu output=%ux%u zoom=%.3f",
+		    f->chip, f->sensor, f->sequence, width, height, isp->zoom);
+#endif
 	}
 	if (out->delivered++ == 0) {
 		say("%s: the first picture given (%ux%u %c%c%c%c)", out->name, width, height, pf >> 24, pf >> 16 & 255,
@@ -1255,7 +1678,15 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
  * the photograph made at utility QoS, the frames going on: 5 of some 92 frames lost in the 3 s after the shutter, where
  * at user-initiated (the photograph in 0.45-0.9 s rather than 1-2.9) it was 12 and 24; the stream's stop waits for it.
  */
+/* A 12 MP render at utility QoS can miss the whole interval between
+ * a shutter press and a lens switch. Keep preview priority one tier above. */
+#ifdef HAKIOS_CEPHEUS_REAR
+#define STILL_QOS QOS_CLASS_USER_INITIATED
+#else
+#define STILL_QOS QOS_CLASS_UTILITY
+#endif
 struct still_job {
+	uint64_t generation;
 	struct stream *s;
 	struct output *out;
 	struct isp isp;
@@ -1269,8 +1700,11 @@ still_work(void *context)
 {
 	struct still_job *j = context;
 
-	deliver(j->s, j->out, &j->isp, &j->f, j->raw, j->metadata, &j->s->lock, QOS_CLASS_UTILITY);
-	say("the photograph is given (%llu so far)", (unsigned long long)__atomic_add_fetch(&j->s->stills_given, 1, __ATOMIC_RELAXED));
+	if (deliver(j->s, j->out, &j->isp, &j->f, j->raw, j->metadata, &j->s->lock, j->generation, STILL_QOS)) {
+		say("the photograph is given (%llu so far)", (unsigned long long)__atomic_add_fetch(&j->s->stills_given, 1, __ATOMIC_RELAXED));
+	} else {
+		say("the queued photograph was not delivered");
+	}
 	free(j->raw);
 	if (j->metadata != NULL) {
 		CFRelease(j->metadata);
@@ -1290,7 +1724,7 @@ still_queue(struct stream *s, struct output *out, const struct isp *isp, const s
 	struct still_job *j = calloc(1, sizeof(*j));
 
 	dispatch_once(&once, ^{
-		q = dispatch_queue_create("hakios-camera-still", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
+		q = dispatch_queue_create("hakios-camera-still", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, STILL_QOS, 0));
 	});
 	if (j == NULL || q == NULL || (j->raw = malloc(bytes)) == NULL) {
 		free(j);
@@ -1299,6 +1733,7 @@ still_queue(struct stream *s, struct output *out, const struct isp *isp, const s
 	memcpy(j->raw, raw, bytes);
 	j->s = s;
 	j->out = out;
+	j->generation = out->generation;
 	j->isp = *isp;
 	j->f = *f;
 	j->metadata = metadata != NULL ? CFRetain(metadata) : NULL;
@@ -1588,6 +2023,11 @@ load_tuning(struct isp *isp, const struct hakios_camera_frame *f)
 static bool
 same_shape(const struct hakios_camera_frame *f, const struct hakios_camera_frame *head)
 {
+#ifdef HAKIOS_CEPHEUS_REAR
+	if (memcmp(f->magic, head->magic, sizeof(head->magic)) || memcmp(f->chip, head->chip, sizeof(head->chip)) ||
+	    f->darwin_back != head->darwin_back || f->darwin_front != head->darwin_front || f->bayer != head->bayer)
+		return false;
+#endif
 	return f->header_bytes == head->header_bytes && f->sensor == head->sensor && f->format == head->format &&
 	    f->width == head->width && f->height == head->height && f->stride == head->stride;
 }
@@ -1597,6 +2037,48 @@ same_shape(const struct hakios_camera_frame *f, const struct hakios_camera_frame
  * made again -- each would fail at once, at every RequestStreams -- and the graph's start is told so.
  */
 static bool kernel_fault;
+
+#ifdef HAKIOS_CEPHEUS_VIDEO
+/* At most one future frame. The worker finishes AE and AF writes before
+ * submitting the read, and joins it before mutating the ISP or the header.
+ * The renderer only reads the current RAW buffer and the ISP. */
+struct video_read_ahead {
+	int device, error;
+	uint8_t *buffer;
+	size_t bytes;
+	ssize_t result;
+	const struct hakios_camera_frame *head;
+	const struct isp *isp;
+	struct isp_stats stats;
+};
+
+static void
+video_read(void *context)
+{
+	struct video_read_ahead *next = context;
+	next->result = read(next->device, next->buffer, next->bytes);
+	next->error = next->result < 0 ? errno : 0;
+	const struct hakios_camera_frame *f = (const void *)next->buffer;
+	if (next->result == (ssize_t)next->bytes && same_shape(f, next->head)) {
+		isp_measure(next->isp, f, next->buffer + f->header_bytes, &next->stats);
+	}
+}
+#endif
+
+#ifdef HAKIOS_CEPHEUS_MOVIE_CLOCK
+/* The front camera is sensor 0. Only .a distinguishes its pulse from
+ * release. The kernel checks the client, sensor, limits and timer. */
+static bool
+movie_clock(int device, bool active, unsigned sensor)
+{
+	struct hakios_camera_command c = { .command = 5, .a = active, .b = active ? sensor : 0 };
+	ssize_t ret = write(device, &c, sizeof(c));
+	if (ret == sizeof(c)) return true;
+	say("cepheus: movie CPU lease rejected sensor=%u active=%u result=%ld error=%d",
+	    sensor, (unsigned)active, (long)ret, errno);
+	return false;
+}
+#endif
 
 static void *
 worker(void *context)
@@ -1609,7 +2091,23 @@ worker(void *context)
 	uint8_t *buffer = NULL;
 	size_t bytes = 0;
 	uint32_t tuned_for = ~0u;
+#ifdef HAKIOS_CEPHEUS_REAR
+	const struct cepheus_sensor *sensor = &cepheus_sensors[s->camera->port];
+#ifdef HAKIOS_CEPHEUS_REAR_PAIR
+	unsigned lens_outputs = 0;
+#endif
+	unsigned focus_samples = 0, focus_changes = 0;
+#ifdef HAKIOS_CEPHEUS_MOVIE_CLOCK
+	bool leased = false, lease_failed = false;
+#endif
+#ifdef HAKIOS_CEPHEUS_VIDEO
+	uint64_t last_sequence = 0, last_pts = 0, max_gap_ns = 0, refused_start = 0;
+	unsigned recorded_reads = 0, missing = 0;
+#endif
+	int focus_first = -1, focus_last = -1, focus_min = -1, focus_max = -1;
+#else
 	bool switched = false;
+#endif
 	float lux = -1, cct = -1;
 	struct af af = { 0 };
 	int device = open(HAKIOS_CAMERA_DEVICE, O_RDWR), failures = 0;
@@ -1621,6 +2119,25 @@ worker(void *context)
 	 * preview lost at a time (28.11); its pictures' pieces were the interface's already
 	 */
 	pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#ifdef HAKIOS_CEPHEUS_REAR
+	if (device >= 0) {
+		/* The first read starts the selected sensor. Select it first so a
+		 * switch to the front camera never starts a rear exposure. */
+		struct hakios_camera_command c = { .command = HAKIOS_CAMERA_SENSOR, .a = sensor->index, .b = ~0u };
+		ssize_t n;
+		do {
+			n = write(device, &c, sizeof(c));
+		} while (n < 0 && errno == EINTR);
+		if (n != (ssize_t)sizeof(c)) {
+			int error = n < 0 ? errno : EIO;
+			say("cepheus: cannot select %s sensor=%u (%s)", sensor->chip, c.a, strerror(error));
+			close(device);
+			__atomic_store_n(&s->worker_done, true, __ATOMIC_RELEASE);
+			return NULL;
+		}
+		say("cepheus: %s selects %s sensor=%u", s->camera->name, sensor->chip, c.a);
+	}
+#endif
 	if (device < 0) {
 		if (errno == EIO) {
 			__atomic_store_n(&kernel_fault, true, __ATOMIC_RELEASE);
@@ -1631,6 +2148,12 @@ worker(void *context)
 		return NULL;
 	}
 	isp_init(&isp);
+#ifdef HAKIOS_CEPHEUS_VIDEO
+	struct video_read_ahead next = { .device = device, .head = &head, .isp = &isp };
+	dispatch_group_t input = dispatch_group_create();
+	bool pending = false;
+	unsigned overlapped = 0;
+#endif
 	/* (where a frame's time goes, said every 60 frames: the read, the statistics and exposure, the focus, each output) */
 	mach_timebase_info_data_t tb;
 	mach_timebase_info(&tb);
@@ -1639,11 +2162,29 @@ worker(void *context)
 	unsigned trace_frames = 0;
 	uint64_t trace_from = 0, trace_cpu = 0, trace_busy = 0, trace_wall = 0;
 	while (__atomic_load_n(&s->running, __ATOMIC_ACQUIRE) && failures < 5) {
-		ssize_t n;
-
+		ssize_t n = 0;
+		uint64_t r0 = mach_absolute_time();
+		bool have_frame = false;
 		if (buffer == NULL) {
-			n = read(device, &head, sizeof(head));
-			if (n != (ssize_t)sizeof(head)) {
+			/* The kernel consumes one exposure even on a header-only read.
+			 * Cover the largest of the two known rear modes on the first
+			 * read; still validate identity, geometry and the exact length. */
+			uint8_t *first = NULL;
+#ifdef HAKIOS_CEPHEUS_REAR
+			const size_t max_rear = sizeof(head) + 5824u * 2608u;
+			if (sensor->index != CEPHEUS_FRONT) first = malloc(max_rear);
+			if (first) {
+				n = read(device, first, max_rear);
+				if (n >= (ssize_t)sizeof(head)) memcpy(&head, first, sizeof(head));
+			} else
+#endif
+			{
+				n = read(device, &head, sizeof(head));
+			}
+			if (n < (ssize_t)sizeof(head)) {
+				int read_error = errno;
+				free(first);
+				errno = read_error;
 				failures += n < 0 && errno == EAGAIN ? 0 : 1;
 				if (n < 0 && errno == EIO) {
 					say("the kernel's camera has had a fault: no frames");
@@ -1652,6 +2193,17 @@ worker(void *context)
 				}
 				continue;
 			}
+#ifdef HAKIOS_CEPHEUS_REAR
+			/* A frame can still be queued during the switch. Never show it
+			 * or the kernel's fallback sensor as the requested lens. */
+			if (!cepheus_selected(sensor, &head)) {
+				free(first);
+				if (failures++ == 0)
+					say("cepheus: waiting for %s sensor=%u, dropped %.12s sensor=%u (back=%u front=%u)",
+					    sensor->chip, sensor->index, head.chip, head.sensor, head.darwin_back, head.darwin_front);
+				continue;
+			}
+#else
 			if (head.sensor != sensor_of(s->camera, &head)) {
 				/* another camera's frames (the kernel's last sensor): changed, and the next ones are this one's */
 				if (!switched) {
@@ -1663,6 +2215,7 @@ worker(void *context)
 				}
 				continue;
 			}
+#endif
 			/*
 			 * (a header that no buffer is to be sized from, or whose frame the ISP would read past the end of: anything
 			 * but RAW10, too small, or lines too short for their pixels -- any stride of at least the width was taken
@@ -1670,20 +2223,36 @@ worker(void *context)
 			 */
 			if (head.header_bytes < sizeof(head) || head.header_bytes > 4096 || !isp_frame_readable(&head) ||
 			    (uint64_t)head.stride * head.height > (64u << 20)) {
+				free(first);
 				failures++;
 				continue;
 			}
 			bytes = head.header_bytes + (size_t)head.stride * head.height;
-			buffer = malloc(bytes);
+			have_frame = first && n == (ssize_t)bytes;
+			if (!have_frame) free(first);
+			buffer = have_frame ? first : malloc(bytes);
 			if (buffer == NULL) {
 				say("no memory for a frame of %zu bytes", bytes);
 				break;
 			}
 			say("frames of %ux%u from the kernel (the %s)", head.width, head.height, s->camera->name);
-			continue;
+			if (!have_frame) continue;
 		}
-		uint64_t r0 = mach_absolute_time();
-		n = read(device, buffer, bytes);
+#ifdef HAKIOS_CEPHEUS_VIDEO
+		bool measured = pending;
+		if (pending) {
+			dispatch_group_wait(input, DISPATCH_TIME_FOREVER);
+			pending = false;
+			uint8_t *previous = buffer;
+			buffer = next.buffer;
+			next.buffer = previous;
+			n = next.result;
+			if (n < 0) errno = next.error;
+		} else
+#endif
+		if (!have_frame) {
+			n = read(device, buffer, bytes);
+		}
 		uint64_t r1 = mach_absolute_time();
 
 		const struct hakios_camera_frame *f = (const void *)buffer;
@@ -1696,6 +2265,10 @@ worker(void *context)
 		 */
 		if (n >= (ssize_t)sizeof(head) && !same_shape(f, &head)) {
 			say("the kernel's frames changed shape (%ux%u, camera %u): sized again", f->width, f->height, f->sensor);
+#ifdef HAKIOS_CEPHEUS_VIDEO
+			free(next.buffer);
+			next.buffer = NULL;
+#endif
 			free(buffer);
 			buffer = NULL;
 			continue;
@@ -1714,10 +2287,60 @@ worker(void *context)
 		const uint8_t *raw = buffer + f->header_bytes;
 		struct hakios_camera_command c;
 
+#if defined(HAKIOS_CEPHEUS_VIDEO) && defined(HAKIOS_CEPHEUS_REAR)
+		/* Exactly one hardware stream may feed the graph. Publish only
+		 * after the complete RAW frame passed shape and identity checks. */
+		__atomic_store_n(&stream_cores, cepheus_avc_cores(f->sensor), __ATOMIC_RELEASE);
+		bool in_movie = __atomic_load_n(&s->recording, __ATOMIC_ACQUIRE)
+#ifndef HAKIOS_CEPHEUS_VENUS_APP
+		    && sensor->index != CEPHEUS_FRONT
+#endif
+		    && f->sensor == sensor->index && cepheus_video_frame(f);
+#ifdef HAKIOS_CEPHEUS_MOVIE_CLOCK
+		if (!lease_failed && (in_movie || leased)) {
+			bool ok = movie_clock(device, in_movie, sensor->index);
+			lease_failed = !ok && in_movie;
+			leased = ok && in_movie;
+		}
+		if (!in_movie) lease_failed = false;
+#endif
+		if (in_movie) {
+			if (!recorded_reads) refused_start = s->out[0].refused;
+			if (last_sequence && f->sequence > last_sequence + 1)
+				missing += f->sequence - last_sequence - 1;
+			if (last_pts && f->time > last_pts) {
+				uint64_t ns = (f->time - last_pts) * tb.numer / tb.denom;
+				if (ns > max_gap_ns) max_gap_ns = ns;
+			}
+			last_sequence = f->sequence;
+			last_pts = f->time;
+			recorded_reads++;
+		}
+		if (recorded_reads && (!in_movie || recorded_reads % 300 == 0)) {
+			say("cepheus: recording sensor=%u raw=%u missing=%u max_gap_us=%llu pool_skipped=%llu final=%d",
+			    sensor->index, recorded_reads, missing, (unsigned long long)(max_gap_ns / 1000),
+			    (unsigned long long)(s->out[0].refused - refused_start), !in_movie);
+			if (!in_movie) {
+				last_sequence = last_pts = max_gap_ns = 0;
+				recorded_reads = missing = 0;
+			}
+		}
+#endif
+#ifdef HAKIOS_CEPHEUS_REAR_PAIR
+		if (!s->frames) lens_time(s, "raw");
+#endif
 		if (window_start == 0) window_start = r0;
 		t_wait += r0 - mark;
 		t_read += r1 - r0;
-		isp_measure(&isp, f, raw, &st);
+#ifdef HAKIOS_CEPHEUS_VIDEO
+		if (measured) {
+			st = next.stats;
+			overlapped++;
+		} else
+#endif
+		{
+			isp_measure(&isp, f, raw, &st);
+		}
 		isp_awb(&isp, &st);
 		if (f->sensor != tuned_for) {
 			tuned_for = f->sensor;
@@ -1732,6 +2355,13 @@ worker(void *context)
 		isp_tune(&isp, lux, cct);
 		isp.zoom = s->zoom;
 		isp.turned = f->upside_down;
+#ifdef HAKIOS_CEPHEUS_CAMERA
+		if (s->frames % 300 == 0) {
+			say("cepheus: %s chip=%.16s sensor=%u raw=%ux%u turned=%u format=%d asked=%.3f base=%.3f zoom=%.3f",
+			    s->camera->name, f->chip, f->sensor, f->width, f->height, (unsigned)isp.turned, s->format_index,
+			    s->zoom_asked, s->camera->base_zoom, isp.zoom);
+		}
+#endif
 		if (isp_ae(&isp, f, &st, &c)) {
 			(void)write(device, &c, sizeof(c));
 		}
@@ -1744,9 +2374,44 @@ worker(void *context)
 		}
 		uint64_t a0 = mach_absolute_time();
 		t_stats += a0 - r1;
+#ifdef HAKIOS_CEPHEUS_REAR
+		/* Count the positions reported in incoming frames, independent
+		 * of AF requests. These are driver positions, not optical feedback. */
+		if (f->focus != HAKIOS_CAMERA_NO_FOCUS && f->focus <= 1023) {
+			int position = (int)f->focus;
+			if (focus_samples++ == 0) {
+				focus_first = focus_min = focus_max = position;
+			} else if (position != focus_last) {
+				focus_changes++;
+				if (position < focus_min) focus_min = position;
+				if (position > focus_max) focus_max = position;
+			}
+			focus_last = position;
+		}
+#endif
 		af_frame(device, &af, f, raw, s->af_window, s->af_locked);
 		t_af += mach_absolute_time() - a0;
 		s->frames++;
+#ifdef HAKIOS_CEPHEUS_VIDEO
+		bool read_ahead = __atomic_load_n(&s->recording, __ATOMIC_ACQUIRE);
+#ifdef HAKIOS_CEPHEUS_VENUS_APP
+		/* Warm the second RAW buffer before the shutter. This still uses
+		 * one outstanding read, with the same shape check and stop join. */
+		read_ahead |= s->graph_running && s->format_index == 1 && s->frames >= 5 &&
+		    f->sensor == sensor->index;
+#endif
+		if (input && read_ahead && __atomic_load_n(&s->running, __ATOMIC_ACQUIRE) &&
+		    cepheus_video_frame(f) && (!next.buffer || next.bytes == bytes)) {
+			if (!next.buffer) {
+				next.buffer = malloc(bytes);
+				next.bytes = bytes;
+			}
+			if (next.buffer) {
+				pending = true;
+				dispatch_group_async_f(input, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), &next, video_read);
+			}
+		}
+#endif
 
 		CFDictionaryRef metadata = frame_metadata(&isp, f, &st, s->port, s);
 
@@ -1767,6 +2432,10 @@ worker(void *context)
 		}
 		pthread_mutex_lock(&s->lock);
 		uint64_t d_first = mach_absolute_time();
+#ifdef HAKIOS_CEPHEUS_PROFILE
+		/* A missing or refused primary buffer must never leave the previous frame available. */
+		s->video.width = 0;
+#endif
 		for (int i = 0; s->graph_running && i < OUTPUTS; i++) {
 			struct output *out = &s->out[i];
 
@@ -1788,14 +2457,22 @@ worker(void *context)
 				say("a photograph queued");
 			} else if (still) {
 				/* (a photograph is given only when it went: one asked for and dropped -- no buffer free -- is asked for still) */
-				if (deliver(s, out, &isp, f, raw, metadata, NULL, QOS_CLASS_USER_INTERACTIVE)) {
+				if (deliver(s, out, &isp, f, raw, metadata, NULL, out->generation, QOS_CLASS_USER_INTERACTIVE)) {
 					say("the photograph is given (%llu so far)", (unsigned long long)__atomic_add_fetch(&s->stills_given, 1,
 					    __ATOMIC_RELAXED));
 				} else {
 					still = false;
 				}
 			} else {
-				deliver(s, out, &isp, f, raw, metadata, NULL, QOS_CLASS_USER_INTERACTIVE);
+				bool sent = deliver(s, out, &isp, f, raw, metadata, NULL, out->generation, QOS_CLASS_USER_INTERACTIVE);
+#ifdef HAKIOS_CEPHEUS_REAR_PAIR
+				if (sent && i == 0 && lens_outputs < 5) {
+					lens_time(s, lens_outputs ? "next" : "first");
+					lens_outputs++;
+				}
+#else
+				(void)sent;
+#endif
 			}
 			t_out[i] += mach_absolute_time() - d0;
 			n_out[i]++;
@@ -1810,6 +2487,17 @@ worker(void *context)
 			CFRelease(metadata);
 		}
 		mark = mach_absolute_time();
+#ifdef CEPHEUS_RENDER_PAIR
+		struct video_frame *v = &s->video;
+		if (v->paired_frames && (v->paired_frames >= 60 || !in_movie)) {
+			double wall_ns = (double)v->paired_wall * tb.numer / tb.denom;
+			say("cepheus: rear render workers=2 frames=%u split=%u caller_strips=%u/%u wall_ms=%.2f cpu_ms=%.2f effective_cores=%.2f",
+			    v->paired_frames, v->split_frames, v->caller_strips, v->paired_strips, wall_ns / 1e6 / v->paired_frames,
+			    v->paired_cpu_ns / 1e6 / v->paired_frames, wall_ns > 0 ? v->paired_cpu_ns / wall_ns : 0.0);
+			v->paired_wall = v->paired_cpu_ns = 0;
+			v->paired_frames = v->paired_strips = v->caller_strips = v->split_frames = 0;
+		}
+#endif
 		/* (after a photograph, each frame said: where the next seconds' time goes) */
 		if (trace_frames > 0) {
 			double k1 = (double)tb.numer / tb.denom / 1e6;
@@ -1831,6 +2519,12 @@ worker(void *context)
 			    output_names[0], n_out[0] ? t_out[0] * k * 60 / n_out[0] : 0.0, (unsigned long long)n_out[0], output_names[1],
 			    n_out[1] ? t_out[1] * k * 60 / n_out[1] : 0.0, (unsigned long long)n_out[1], output_names[2],
 			    n_out[2] ? t_out[2] * k * 60 / n_out[2] : 0.0, (unsigned long long)n_out[2]);
+#ifdef HAKIOS_CEPHEUS_VIDEO
+			if (overlapped) {
+				say("cepheus: prefetched RAW frames %u/60, render %.1f ms per frame", overlapped, render_wall * k);
+				overlapped = 0;
+			}
+#endif
 			window_frames = 0;
 			window_start = mark;
 			render_wall = render_busy = render_cpu_ns = 0;
@@ -1843,8 +2537,31 @@ worker(void *context)
 			    (double)f->gain / f->gain_unity, isp.digital, st.mean[1], isp.wb[0], isp.wb[2], lux, cct);
 		}
 	}
+#ifdef HAKIOS_CEPHEUS_PROFILE
+#ifdef HAKIOS_CEPHEUS_VIDEO
+	free(s->video.history);
+#endif
+	free(s->video.pixels);
+	s->video = (struct video_frame){ 0 };
+#endif
+#ifdef HAKIOS_CEPHEUS_VIDEO
+	if (pending) {
+		dispatch_group_wait(input, DISPATCH_TIME_FOREVER);
+		if (next.error == EIO) __atomic_store_n(&kernel_fault, true, __ATOMIC_RELEASE);
+	}
+#ifdef HAKIOS_CEPHEUS_MOVIE_CLOCK
+	if (leased) (void)movie_clock(device, false, sensor->index);
+#endif
+	if (input) dispatch_release(input);
+	free(next.buffer);
+	stream_recording(s, false);
+#endif
 	free(buffer);
 	close(device);
+#ifdef HAKIOS_CEPHEUS_REAR
+	say("cepheus: focus chip=%s sensor=%u samples=%u changes=%u first=%d last=%d min=%d max=%d",
+	    sensor->chip, sensor->index, focus_samples, focus_changes, focus_first, focus_last, focus_min, focus_max);
+#endif
 	if (isp.tuning != NULL) {
 		/* (isp_load_tuning()'s: else a start of the camera's -- a turn to the other one -- leaves a tuning behind each time) */
 		free(isp.tuning->file);
@@ -1862,9 +2579,9 @@ worker(void *context)
  * takes a moment to settle and the exposure longer), the second only when the graph starts the
  * stream itself (`graph` true, the FigCaptureStream start method).
  */
-static CMBaseObjectRef all_streams[2];  /* the device's, back and front */
+static CMBaseObjectRef all_streams[CAMERAS];
 /*
- * The starts and stops of both streams, one at a time, each whole: they come from the capture graph's threads,
+ * The starts and stops of the streams, one at a time, each whole: they come from the capture graph's threads,
  * the device's RequestStreams and the streams' finalizing, and a start stops the other stream's frames. Two at
  * once, each reading "running" before the other had written it, could make two workers of a stream (one of them
  * never joined, reading frames into a stream freed under it) or join one twice. The workers never take it: a stop
@@ -1905,7 +2622,7 @@ stream_begin(CMBaseObjectRef o, bool graph)
 		return ERR_NOT_AVAILABLE;
 	}
 	/* one camera at a time: the kernel gives one sensor's frames (the other stream's worker stopped first) */
-	for (int i = 0; i < 2; i++) {
+	for (int i = 0; i < CAMERAS; i++) {
 		struct stream *other = all_streams[i] != NULL && all_streams[i] != o ? stream_of(all_streams[i]) : NULL;
 
 		if (other != NULL && other->worker_started && !__atomic_load_n(&other->worker_done, __ATOMIC_ACQUIRE)) {
@@ -1921,6 +2638,9 @@ stream_begin(CMBaseObjectRef o, bool graph)
 	__atomic_store_n(&s->running, true, __ATOMIC_RELEASE);
 	__atomic_store_n(&s->worker_done, false, __ATOMIC_RELEASE);
 	s->frames = 0;
+#ifdef HAKIOS_CEPHEUS_REAR_PAIR
+	lens_time(s, "start");
+#endif
 	say("stream: frames begin (format %d)", s->format_index);
 	if (pthread_create(&s->worker, NULL, worker, o) != 0) {
 		__atomic_store_n(&s->running, false, __ATOMIC_RELEASE);
@@ -1944,6 +2664,9 @@ stream_stop_locked(CMBaseObjectRef o)
 {
 	struct stream *s = stream_of(o);
 
+#ifdef HAKIOS_CEPHEUS_REAR_PAIR
+	if (s->worker_started) lens_time(s, "stop");
+#endif
 	say("stream: stop (%llu frames, %llu pictures given)", (unsigned long long)s->frames,
 	    (unsigned long long)s->out[0].delivered);
 	/* (a photograph still being made gets its buffer and handler as it was asked for, at most a second's wait) */
@@ -1952,7 +2675,9 @@ stream_stop_locked(CMBaseObjectRef o)
 	}
 	pthread_mutex_lock(&s->lock);
 	s->graph_running = false;
+	s->stills_wanted = 0;
 	for (int i = 0; i < OUTPUTS; i++) {
+		s->out[i].generation++;
 		let_go(&s->out[i]);
 	}
 	pthread_mutex_unlock(&s->lock);
@@ -1961,6 +2686,10 @@ stream_stop_locked(CMBaseObjectRef o)
 		pthread_join(s->worker, NULL);
 		s->worker_started = false;
 	}
+#ifdef HAKIOS_CEPHEUS_VENUS_APP
+	/* Also cover failure before the worker entered its frame loop. */
+	stream_recording(s, false);
+#endif
 }
 
 static OSStatus
@@ -2044,12 +2773,15 @@ stream_finalize(CMBaseObjectRef o)
 	/* (stopped and out of the streams' list in one go: the other stream's next start would look at it after it is freed) */
 	pthread_mutex_lock(&run_lock);
 	stream_stop_locked(o);
-	for (int i = 0; i < 2; i++) {
+	for (int i = 0; i < CAMERAS; i++) {
 		if (all_streams[i] == o) {
 			all_streams[i] = NULL;
 		}
 	}
 	pthread_mutex_unlock(&run_lock);
+	/* A detached render can outlast the bounded stop wait. The worker
+	 * has joined, so the count can only fall. No lock is held here. */
+	while (__atomic_load_n(&s->stills_pending, __ATOMIC_ACQUIRE)) usleep(1000);
 	for (int i = 0; i < OUTPUTS; i++) {
 		if (s->out[i].config) {
 			CFRelease(s->out[i].config);
@@ -2078,8 +2810,15 @@ stream_finalize(CMBaseObjectRef o)
 static CFStringRef
 stream_description(CMBaseObjectRef o)
 {
+#ifdef HAKIOS_CEPHEUS_REAR
+	return CFStringCreateWithFormat(NULL, NULL, CFSTR("<HakiosCaptureStream: %s>"), stream_of(o)->camera->name);
+#elif defined(HAKIOS_CEPHEUS_FRONT_ONLY)
+	(void)o;
+	return CFRetain(CFSTR("<HakiosCaptureStream: the front camera>"));
+#else
 	(void)o;
 	return CFRetain(CFSTR("<HakiosCaptureStream: the wide camera>"));
+#endif
 }
 
 static const struct base_class stream_base = {
@@ -2243,7 +2982,11 @@ static CFStringRef
 device_description(CMBaseObjectRef o)
 {
 	(void)o;
+#ifdef HAKIOS_CEPHEUS_FRONT_ONLY
+	return CFRetain(CFSTR("<HakiosCaptureDevice: the front camera>"));
+#else
 	return CFRetain(CFSTR("<HakiosCaptureDevice: the back camera>"));
+#endif
 }
 
 static const struct base_class device_base = {
@@ -2260,8 +3003,15 @@ OSStatus
 hakios_camera_device_create(CFAllocatorRef allocator, CFDictionaryRef options, CMBaseObjectRef *out)
 {
 	static bool found, usable;
-	CMBaseObjectRef device = NULL, stream[2];
+	CMBaseObjectRef device = NULL, stream[CAMERAS] = { NULL };
 	struct device *d;
+#ifdef HAKIOS_CEPHEUS_FRONT_ONLY
+	/* Both board indices name the same S5K3T1. Publish just N104's front
+	 * stream, keeping its real port, unique ID, formats and 1x base zoom. */
+	const int first = 1;
+#else
+	const int first = 0;
+#endif
 
 	(void)options;
 	if (!found) {
@@ -2271,30 +3021,48 @@ hakios_camera_device_create(CFAllocatorRef allocator, CFDictionaryRef options, C
 	if (!usable || out == NULL) {
 		return ERR_UNSUPPORTED;
 	}
-	if ((stream[0] = stream_create(allocator, &cameras[0], port_back)) == NULL) {
-		return ERR_UNSUPPORTED;
-	}
-	if ((stream[1] = stream_create(allocator, &cameras[1], port_front)) == NULL) {
-		CFRelease(stream[0]);
-		return ERR_UNSUPPORTED;
+	for (int i = first; i < CAMERAS; i++) {
+		CFStringRef port = cameras[i].port == FRONT ? port_front : port_back;
+#ifdef HAKIOS_CEPHEUS_REAR_PAIR
+		if (cameras[i].port == ULTRA_WIDE) port = port_ultra;
+#endif
+		stream[i] = stream_create(allocator, &cameras[i], port);
+		if (stream[i] == NULL) {
+			while (i > first) {
+				CFRelease(stream[--i]);
+			}
+			return ERR_UNSUPPORTED;
+		}
 	}
 	if (derived_create(allocator, &device_vtable, device_class_id(), &device) != 0 || device == NULL) {
-		CFRelease(stream[0]);
-		CFRelease(stream[1]);
+		for (int i = first; i < CAMERAS; i++) {
+			CFRelease(stream[i]);
+		}
 		say("the device cannot be made");
 		return ERR_UNSUPPORTED;
 	}
 	d = derived_storage(device);
 	memset(d, 0, sizeof(*d));
-	d->streams = CFArrayCreate(NULL, (const void **)stream, 2, &kCFTypeArrayCallBacks);
+	d->streams = CFArrayCreate(NULL, (const void **)(stream + first), CAMERAS - first, &kCFTypeArrayCallBacks);
+	for (int i = first; i < CAMERAS; i++) {
+		CFRelease(stream[i]);
+	}
+	if (d->streams == NULL) {
+		CFRelease(device);
+		return ERR_UNSUPPORTED;
+	}
 	pthread_mutex_lock(&run_lock);
-	all_streams[0] = stream[0];             /* (kept by the device's array) */
-	all_streams[1] = stream[1];
+	memcpy(all_streams, stream, sizeof(all_streams));  /* kept by the device's array */
 	pthread_mutex_unlock(&run_lock);
 	d->supported = supported(device_props, sizeof(device_props) / sizeof(device_props[0]));
-	CFRelease(stream[0]);
-	CFRelease(stream[1]);
 	*out = device;
-	say("the device made: two streams, the back camera and the front one");
+#ifdef HAKIOS_CEPHEUS_FORCE_ULTRA
+	say("the device made: two streams, ultra wide test and front");
+#elif defined(HAKIOS_CEPHEUS_REAR)
+	say("the device made: three streams, wide, front and ultra wide");
+#else
+	say("%s", first ? "the device made: one stream, the front camera" :
+	    "the device made: two streams, the back camera and the front one");
+#endif
 	return 0;
 }

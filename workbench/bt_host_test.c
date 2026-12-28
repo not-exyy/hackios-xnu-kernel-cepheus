@@ -33,7 +33,7 @@ void mbuf_freem(mbuf_t m __unused) { }
 void read_random(void *buffer, u_int size) { memset(buffer, 0x5a, size); }
 
 /* the service bluetoothd finds the controller by (iokit/Kernel/BoardBluetooth.cpp): nothing here */
-int board_bt_publish(void) { return 0; }
+int board_bt_publish(const uint8_t *selected, uint32_t baud) { return 0; }
 void board_bt_unpublish(void) { }
 
 /* ---- the kernel control, kept as registered, and a socket's calls into it as XNU makes them -------------------- */

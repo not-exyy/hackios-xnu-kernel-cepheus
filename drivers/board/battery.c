@@ -1,5 +1,5 @@
 /*
- * The battery, as the phone's resident UEFI reports it (feature battery-uefi).
+ * Battery state from resident UEFI, the audio DSP, or Cepheus PM8150B.
  *
  * On a phone whose charger is behind the audio DSP (qcom,battery-charger over PMIC GLINK) rather
  * than a fuel gauge of its own, the resident UEFI carries Qualcomm's charger drivers.  xnuloader owns that firmware context on core 0,
@@ -25,6 +25,8 @@
 #include "kernel.h"
 #include "board.h"
 #include "battery_core.h"
+#include "mmio.h"
+#include "spmi.h"
 /* what is said goes to the loader's log as it is said, and to the kernel's (board/log.h) */
 #include "log.h"
 #define printf hakios_say
@@ -103,6 +105,7 @@ battery_snapshot(struct loader_battery *out)
 }
 
 static int battery_source_dsp;
+static bool battery_source_cepheus;
 
 /*
  * When the source in use last said something new (mach_absolute_time): the loader's cache when its polls or its
@@ -119,6 +122,9 @@ static uint32_t loader_polls, loader_sequence;  /* the cache's at the last whole
 static const char *
 battery_source_name(void)
 {
+	if (battery_source_cepheus) {
+		return "the PM8150B fuel gauge";
+	}
 	return battery_source_dsp ? "the audio DSP's battery manager" : "xnuloader's cache";
 }
 
@@ -395,8 +401,8 @@ SYSCTL_INT(_kern_hakios, OID_AUTO, battery_cycles, CTLFLAG_RD | CTLFLAG_LOCKED,
 SYSCTL_INT(_kern_hakios, OID_AUTO, battery_from_dsp, CTLFLAG_RD | CTLFLAG_LOCKED,
     &battery_source_dsp, 0, "1 when the values come from the audio DSP's battery manager");
 
-void
-hakios_battery_report(const struct hakios_battery_state *b)
+static void
+battery_report_gauge(const struct hakios_battery_state *b, bool from_dsp)
 {
 	int percent = (b->percent_hundredths + 50) / 100;
 	const int hundredths = b->temperature_hundredths;
@@ -419,6 +425,12 @@ hakios_battery_report(const struct hakios_battery_state *b)
 	battery_charging = b->status == 1;      /* POWER_SUPPLY_STATUS_CHARGING */
 	battery_soc_estimated = 0;
 	battery_charger_action = b->status;
+	if (!from_dsp) {
+		if (battery_shown_override <= 100) {
+			told.percent_hundredths = (int)battery_shown_override * 100;
+		}
+		battery_shown_tenths = told.percent_hundredths / 10;
+	}
 	if (b->full_uah > 0) {
 		battery_full_uah = b->full_uah;
 	}
@@ -428,9 +440,9 @@ hakios_battery_report(const struct hakios_battery_state *b)
 	if (b->cycles > 0) {
 		battery_cycles = b->cycles;
 	}
-	back = !battery_source_dsp && battery_dsp_gave_way;
+	back = from_dsp && !battery_source_dsp && battery_dsp_gave_way;
 	battery_dsp_gave_way = false;
-	battery_source_dsp = 1;
+	battery_source_dsp = from_dsp;
 	__atomic_store_n(&battery_fresh_at, mach_absolute_time(), __ATOMIC_RELAXED);
 	__atomic_store_n(&battery_heard, true, __ATOMIC_RELAXED);
 	battery_updates++;
@@ -443,11 +455,172 @@ hakios_battery_report(const struct hakios_battery_state *b)
 	(void)battery_quiet();          /* (that it speaks again, if it had gone quiet) */
 }
 
+void
+hakios_battery_report(const struct hakios_battery_state *b)
+{
+	if (!battery_source_cepheus) {
+		battery_report_gauge(b, true);
+	}
+}
+
+/*
+ * Cepheus uses the PM8150B FG Gen4 and SMB5 on SPMI slave 2. Peripheral
+ * layout and scaling: MiCode cepheus-q-oss (192eca8550f9), pm8150b.dtsi
+ * and drivers/power/supply/qcom/{fg-reg.h,fg-util.c,smb5-reg.h,smb5-lib.c}.
+ * Use only observer reads. The resident charger retains its current,
+ * voltage and temperature limits. No ADC conversions or SRAM accesses.
+ */
+enum cepheus_battery_block {
+	CEPH_CHGR, CEPH_DCDC, CEPH_BATIF, CEPH_USBIN, CEPH_SOC, CEPH_BATT_INFO, CEPH_TYPEC, CEPH_BATTERY_BLOCKS
+};
+
+static vm_offset_t cepheus_battery_observers[CEPH_BATTERY_BLOCKS];
+
+static bool
+cepheus_battery_read(enum cepheus_battery_block block, uint8_t reg, uint8_t *bytes, uint32_t count)
+{
+	hakios_spmi_lock();
+	const char *problem = hakios_spmi_read(cepheus_battery_observers[block], reg, bytes, count);
+	hakios_spmi_unlock();
+	return problem == NULL;
+}
+
+static bool
+cepheus_battery_map(void)
+{
+	static const uint16_t ppids[] = {0x210, 0x211, 0x212, 0x213, 0x240, 0x241, 0x215};
+	struct hakios_spmi arb = {0};
+
+	if (!hakios_spmi_map(&arb) || arb.version < ARB_VERSION_5 || arb.version >= ARB_VERSION_7) {
+		return false;
+	}
+	for (uint32_t n = 0; n < arb.channels; n++) {
+		const uint32_t ppid = SPMI_ID_OF(hakios_spmi_channel_map(&arb, n));
+		for (unsigned block = 0; block < CEPH_BATTERY_BLOCKS; block++) {
+			if (ppids[block] == ppid && (!cepheus_battery_observers[block] ||
+			    hakios_spmi_channel_owner(&arb, n) == arb.system)) {
+				cepheus_battery_observers[block] = hakios_spmi_observer(&arb, n);
+			}
+		}
+	}
+	for (unsigned block = 0; block < CEPH_BATTERY_BLOCKS; block++) {
+		if (!cepheus_battery_observers[block]) {
+			printf("battery: PM8150B peripheral %#x not mapped\n", ppids[block]);
+			return false;
+		}
+	}
+	uint8_t soc_type, info_type;
+	return cepheus_battery_read(CEPH_SOC, 0x05, &soc_type, 1) && soc_type == 0x10 &&
+	       cepheus_battery_read(CEPH_BATT_INFO, 0x05, &info_type, 1) && info_type == 0x11;
+}
+
+static bool
+cepheus_battery_gauge(uint8_t *raw_soc, uint8_t values[4])
+{
+	uint8_t soc[2], shadow[4];
+
+	for (unsigned attempt = 0; attempt < 5; attempt++) {
+		if (!cepheus_battery_read(CEPH_SOC, 0x09, soc, sizeof(soc)) ||
+		    !cepheus_battery_read(CEPH_BATT_INFO, 0xa0, values, 4) ||
+		    !cepheus_battery_read(CEPH_BATT_INFO, 0xa6, shadow, sizeof(shadow))) {
+			return false;
+		}
+		if (soc[0] == soc[1] && memcmp(values, shadow, sizeof(shadow)) == 0) {
+			*raw_soc = soc[0];
+			return true;
+		}
+	}
+	return false;
+}
+
+static int
+cepheus_usb_type(uint8_t apsd_status, uint8_t apsd_result)
+{
+	if ((apsd_status & 0x03) == 0x01) {  /* APSD done, no Quick Charge detection */
+		switch (apsd_result & 0x7f) {
+		case 0x01: return 1;    /* SDP */
+		case 0x08: return 2;    /* DCP */
+		case 0x04: return 3;    /* CDP */
+		}
+	}
+	return 0;
+}
+
+static bool
+cepheus_battery_poll(void)
+{
+	struct hakios_battery_state state = {
+		.size = sizeof(state),
+		.temperature_hundredths = -27300,
+		.design_uah = 3300000,
+	};
+	uint8_t soc, gauge[4], battery, path, usb, apsd[3], charger[8];
+
+	if (!cepheus_battery_gauge(&soc, gauge) ||
+	    !cepheus_battery_read(CEPH_BATIF, 0x10, &battery, 1) ||
+	    !cepheus_battery_read(CEPH_DCDC, 0x0b, &path, 1) ||
+	    !cepheus_battery_read(CEPH_USBIN, 0x10, &usb, 1) ||
+	    !cepheus_battery_read(CEPH_USBIN, 0x07, apsd, sizeof(apsd)) ||
+	    !cepheus_battery_read(CEPH_CHGR, 0x06, charger, sizeof(charger))) {
+		return false;
+	}
+
+	state.present = (battery & 0x30) == 0;  /* SMB5 terminal and thermistor/ID present */
+	state.external = (usb & 0x10) != 0;     /* USBIN plugin */
+	state.usb_type = state.external ? cepheus_usb_type(apsd[0], apsd[1]) : 0;
+	const int raw_voltage = gauge[0] | gauge[1] << 8;
+	const int raw_current = gauge[2] | gauge[3] << 8;
+	const int signed_current = (raw_current ^ 0x8000) - 0x8000;
+	state.voltage_uv = (int)((int64_t)raw_voltage * 122070 / 1000);
+	state.current_ua = (int)(-(int64_t)signed_current * 488281 / 1000);
+	if (state.present && (state.voltage_uv < 2500000 || state.voltage_uv > 5000000)) {
+		return false;
+	}
+	int percent = soc == 0 ? 0 : soc == 255 ? 100 : 1 + ((soc - 1) * 98 + 126) / 253;
+	state.percent_hundredths = percent * 100;
+	const uint8_t phase = charger[0] & 7;
+	const bool active = phase >= 1 && phase <= 4 && (charger[7] & 0x0c) == 0;
+	const bool usb_online = state.external && (path & 0x51) == 0x11;
+	const bool gaining = state.present && usb_online && active && state.current_ua >= BAT_TIME_LEAST_UA;
+	state.status = !state.external ? 2 : gaining ? 1 : phase == 5 && percent == 100 ? 4 : 3;
+	battery_report_gauge(&state, false);
+	hakios_tl("battery: PM8150B soc=%u/%d%% voltage_uv=%d current_ua=%d present=%d usb=%d path=%02x "
+	    "phase=%u temp_limit=%02x apsd=%02x/%02x qc=%02x status=%d\n", soc, percent,
+	    state.voltage_uv, state.current_ua, state.present, state.external, path, phase,
+	    charger[7], apsd[0], apsd[1], apsd[2], state.status);
+	return true;
+}
+
+static void
+cepheus_battery_log_input(void)
+{
+	uint8_t limits[3], typec[8], usb_cfg[7], icl;
+
+	if (cepheus_battery_read(CEPH_DCDC, 0x06, limits, sizeof(limits)) &&
+	    cepheus_battery_read(CEPH_TYPEC, 0x06, typec, sizeof(typec)) &&
+	    cepheus_battery_read(CEPH_USBIN, 0x60, usb_cfg, sizeof(usb_cfg)) &&
+	    cepheus_battery_read(CEPH_USBIN, 0x70, &icl, 1)) {
+		hakios_tl("battery: PM8150B input limit_max_ma=%u limit_ma=%u aicl_ma=%u configured_ma=%u "
+		    "typec_sink=%02x typec_misc=%02x typec_legacy=%02x adapter_allow=%02x hvdcp=%02x load=%02x icl_mode=%02x\n",
+		    limits[0] * 50u, limits[1] * 50u, limits[2] * 50u, icl * 50u, typec[0], typec[5], typec[7],
+		    usb_cfg[0], usb_cfg[2], usb_cfg[5], usb_cfg[6]);
+	}
+}
+
 static void
 battery_thread(__unused void *parameter, __unused wait_result_t result)
 {
 	for (unsigned tick = 0;; tick++) {
-		battery_poll();
+		if (battery_source_cepheus) {
+			if (!cepheus_battery_poll() && ++battery_failures == 1) {
+				printf("battery: incomplete PM8150B gauge or charger sample\n");
+			}
+			if (tick % 12 == 0) {
+				cepheus_battery_log_input();
+			}
+		} else {
+			battery_poll();
+		}
 		(void)battery_quiet();  /* (said here too: nothing else may ask) */
 		if (tick % 12 == 0) {
 			printf("battery: SOC=%d%%%s, V=%d mV, I=%d mA, T=%d C, battery=%d charger=%d charging=%d "
@@ -467,10 +640,22 @@ hakios_battery_init(void)
 	uint64_t shared_pa = 0;
 	vm_offset_t page;
 	thread_t thread;
+	const struct hakios_board *board = hakios_board();
+	const bool cepheus = board != NULL && strcmp(board->name, "cepheus") == 0 && strcmp(board->soc, "sm8150") == 0;
 
-	if (!hakios_board_has(HAKIOS_HAS_BATTERY_UEFI)) return;
 	if (!PE_parse_boot_argn("battery", &enabled, sizeof(enabled)) || !enabled) return;
+	if (cepheus ? enabled != 2 : !hakios_board_has(HAKIOS_HAS_BATTERY_UEFI)) return;
 	PE_parse_boot_argn("battery_shown", &battery_shown_override, sizeof(battery_shown_override));
+	if (cepheus) {
+		if (!cepheus_battery_map()) {
+			printf("battery: could not identify PM8150B fuel gauge and USB charger\n");
+			return;
+		}
+		battery_source_cepheus = true;
+		printf("battery: PM8150B fuel gauge and USB charger via read-only SPMI\n");
+		if (kernel_thread_start(battery_thread, NULL, &thread) == KERN_SUCCESS) thread_deallocate(thread);
+		return;
+	}
 	/* battery_shared_pa=ADDRESS: the page the loader shares the charger's state in (the loader gives it) */
 	if (!PE_parse_boot_argn("battery_shared_pa", &shared_pa, sizeof(shared_pa)) || shared_pa == 0) {
 		printf("battery: xnuloader did not provide battery_shared_pa\n");

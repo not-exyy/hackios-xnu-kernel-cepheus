@@ -294,6 +294,26 @@ amplifiers_turned_down(void)
 	CHECK(peak_out <= 26030 && peak_out >= 25000, "1 dB down, the peaks are held 2 dB under full scale: %d", peak_out);
 }
 
+static void
+cepheus_pcm_headroom(void)
+{
+	hakios_guard_configure(true, 6 * 8);
+	hakios_guard_attenuation(12 * 8);
+	tone_of(1000);
+	play(4096, 2);
+	hakios_guard_take_report(&report);
+	CHECK(peak_out >= 8130 && peak_out <= 8190, "4096 becomes %d with 6 dB of PCM gain", peak_out);
+	CHECK(report.limited_frames == 0, "the quiet tone needs no peak limiting");
+
+	play(FULL, 2);
+	hakios_guard_take_report(&report);
+	CHECK(report.limited_frames > 0 && peak_ever <= FULL + 1, "limiter held the peak at %d", peak_ever);
+
+	hakios_guard_monitor((6 + 6) * 8);  /* Cancel the makeup gain and apply the 6 dB temperature reduction. */
+	play(FULL, 2);
+	CHECK(peak_out <= 16430, "the warning reduces a full-scale tone to %d", peak_out);
+}
+
 /* what the amplifiers' monitor asks for is taken off as well */
 static void
 monitor_is_obeyed(void)
@@ -379,7 +399,8 @@ main(int argc, char **argv)
 		{ "sustained_tone_is_turned_down", sustained_tone_is_turned_down }, { "level_comes_back", level_comes_back },
 		{ "amplifiers_off", amplifiers_off }, { "low_tones_are_taken_out", low_tones_are_taken_out }, { "filter_off", filter_off },
 		{ "gain_is_limited_not_clipped", gain_is_limited_not_clipped }, { "one_spike", one_spike },
-		{ "amplifiers_turned_down", amplifiers_turned_down }, { "monitor_is_obeyed", monitor_is_obeyed },
+		{ "amplifiers_turned_down", amplifiers_turned_down }, { "cepheus_pcm_headroom", cepheus_pcm_headroom },
+		{ "monitor_is_obeyed", monitor_is_obeyed },
 		{ "the_gain_arrives_by_the_last_frame", the_gain_arrives_by_the_last_frame }, { "long_call", long_call }, { "decibels", decibels },
 	};
 

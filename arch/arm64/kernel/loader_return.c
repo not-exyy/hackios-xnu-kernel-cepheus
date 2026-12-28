@@ -67,6 +67,7 @@ extern void hakios_bt_wcn6750_quiesce(void);
 extern void hakios_backlight_quiesce(void);
 extern void hakios_display_quiesce(void);   /* iokit/Kernel/MiniIOMobileFramebuffer.cpp: flipping undone */
 extern void hakios_thermal_quiesce(void);
+extern void hakios_thermal_osm_restore(void);
 extern void hakios_scmi_perf_quiesce(void);
 extern void hakios_camera_quiesce(void);
 extern void hakios_mic_quiesce(void);
@@ -750,6 +751,7 @@ loader_return_timer(__unused thread_call_param_t p0, __unused thread_call_param_
 		hk_stack_snapshot();
 	}
 	if (!as_panic) {
+		hakios_thermal_osm_restore();   /* cancel touch windows before the final save */
 		hakios_var_save_on_return();   /* the data volume kept, while the system is still whole */
 		hakios_adsp_stop();            /* stop the audio route before the native GPU may reset the phone */
 		hakios_adreno_stop();          /* a GPU kept for the system is given back while there is a thread to wait in */
@@ -782,6 +784,16 @@ loader_return_timer(__unused thread_call_param_t p0, __unused thread_call_param_
 	loader_return_test((void *)(uintptr_t)(as_panic ? 2 : 1));
 }
 
+/* Immutable after early startup. Same epoch as mach_absolute_time(). */
+static uint64_t loader_return_deadline;
+uint64_t hakios_loader_return_deadline(void);
+
+uint64_t
+hakios_loader_return_deadline(void)
+{
+	return loader_return_deadline;
+}
+
 __startup_func
 static void
 loader_return_timer_init(void)
@@ -794,6 +806,7 @@ loader_return_timer_init(void)
 	}
 	thread_call_t call = thread_call_allocate(loader_return_timer, NULL);
 	clock_interval_to_deadline(seconds, NSEC_PER_SEC, &deadline);
+	loader_return_deadline = deadline;
 	thread_call_enter_delayed(call, deadline);
 	/* the snapshot of the watched processes ten seconds before: the host's last look at the live log has it */
 	if (seconds > 20) {
@@ -832,6 +845,7 @@ loader_stop_poll(__unused thread_call_param_t p0, __unused thread_call_param_t p
 		for (const char *c = banner; *c; c++) {
 			loader_log_putc(*c);
 		}
+		hakios_thermal_osm_restore();   /* cancel touch windows before the final save */
 		hakios_var_save_on_return();
 		hakios_adsp_stop();
 		hakios_adreno_stop();

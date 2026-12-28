@@ -1,0 +1,58 @@
+--- a/drivers/iokit/GenericARMPE.cpp
++++ b/drivers/iokit/GenericARMPE.cpp
+@@ -289,12 +289,55 @@
+ 	}
+ }
+ 
++/*
++ * RX2 marks the only camera as rear for cam=5. On the front-only Mi 9 profile,
++ * move that exact four-byte property in the registry before user space starts.
++ * Leave the loader's device tree and the /product/camera node alone.
++ */
++static void
++publishCepheusFrontCamera(void)
++{
++	uint32_t mode = 0, front = 0, fake = 0;
++	if (!PE_parse_boot_argn("cam", &mode, sizeof(mode)) || mode != 5 ||
++	    !PE_parse_boot_argn("cam_front", &front, sizeof(front)) || front != 1 ||
++	    (PE_parse_boot_argn("cam_fake", &fake, sizeof(fake)) && fake != 0)) {
++		return;
++	}
++	IORegistryEntry * chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
++	OSData * board = chosen ? OSDynamicCast(OSData, chosen->getProperty("darwin-board")) : NULL;
++	bool cepheus = board && board->getLength() == sizeof("cepheus") && board->isEqualTo("cepheus", sizeof("cepheus"));
++	OSSafeReleaseNULL(chosen);
++	if (!cepheus) {
++		return;
++	}
++
++	const uint32_t one = 1;
++	IORegistryEntry * isp = IORegistryEntry::fromPath("/arm-io/isp", gIODTPlane);
++	OSData * rear = isp ? OSDynamicCast(OSData, isp->getProperty("camera-rear")) : NULL;
++	if (rear && rear->getLength() == sizeof(one) && rear->isEqualTo(&one, sizeof(one)) &&
++	    !isp->getProperty("camera-front") && isp->setProperty("camera-front", rear)) {
++		/* The new key now retains the original OSData. Keep exactly one facing. */
++		if (isp->getProperty("camera-front") == rear) {
++			isp->removeProperty("camera-rear");
++		}
++		if (!isp->getProperty("camera-rear")) {
++			printf("camera: cepheus capability camera-front=1 published (OSData, 4 bytes), camera-rear absent\n");
++			isp->release();
++			return;
++		}
++		isp->removeProperty("camera-front");
++	}
++	printf("camera: cepheus capability unchanged, could not move RX2 camera-rear\n");
++	OSSafeReleaseNULL(isp);
++}
++
+ bool
+ GenericARMPE::start(IOService * provider)
+ {
+ 	if (!super::start(provider)) {
+ 		return false;
+ 	}
++	publishCepheusFrontCamera();
+ 	IOLog("GenericARMPE: platform \"%s\"\n", provider->getName());
+ 	/*
+ 	 * The time of day is this platform expert's (getGMTTimeOfDay(): the loader's boot epoch), not an

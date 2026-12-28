@@ -2,28 +2,25 @@
  * Included by efi_disk.c only in the isolated Mi 9 archive provider.
  * Unmodified U-Boot uses synchronous SCSI, one tag, and no bounce buffer.
  */
-#define VAR_DISK_FIRST 5637632ULL
+#include "cepheus-ufs-profile.h"
+#define VAR_DISK_FIRST CEPHEUS_DARWIN_FIRST
 #define VAR_SLOT_FIRST 2097152ULL
 #define VAR_SLOT_BLOCKS 524288ULL
 #define VAR_LIMIT (VAR_SLOT_FIRST + 2 * VAR_SLOT_BLOCKS)
 #define VAR_BS 4096U
 
-/* Exact little-endian GPT record 32, including both GUIDs, attributes and
- * the complete UTF-16LE name. The host test also compares all 128 bytes
- * against the geometry and GUIDs declared by the board. */
-static const unsigned char var_gpt[128] = {
-	0xef,0x57,0x34,0x7c,0x00,0x00,0xaa,0x11,0xaa,0x11,0x00,0x30,0x65,0x43,0xec,0xac,
-	0xb0,0x6a,0xd7,0x15,0x5f,0xf0,0xfd,0x44,0xb9,0x5e,0x3d,0xf4,0x61,0x84,0x51,0x37,
-	0x00,0x06,0x56,0,0,0,0,0,0xfa,0x07,0xd6,0,0,0,0,0,
-	0,0,0,0,0,0,0,0,'d',0,'a',0,'r',0,'w',0,'i',0,'n',0
-};
+/* Generated from both verified GPT copies. No default write target. */
+static const unsigned char var_gpt[128] = CEPHEUS_GPT_RECORD;
+_Static_assert(VAR_LIMIT < CEPHEUS_DARWIN_BLOCKS &&
+               CEPHEUS_DARWIN_LAST < CEPHEUS_DISK_LAST &&
+               CEPHEUS_DISK_LAST < 0xffffffffULL, "invalid archive bounds");
 
 static bool var_partition(const struct blk_desc *desc, unsigned int part,
 			  const struct disk_partition *p, const struct efi_partition_info *info)
 {
 	return desc && desc->uclass_id == UCLASS_SCSI && !desc->lun && !desc->target &&
-		desc->blksz == VAR_BS && desc->lba == 14026752 && desc->part_type == PART_TYPE_EFI &&
-		part == 32 && p && p->start == VAR_DISK_FIRST && p->size == 8389115 &&
+		desc->blksz == VAR_BS && desc->lba == CEPHEUS_DISK_LAST + 1 && desc->part_type == PART_TYPE_EFI &&
+		part == 32 && p && p->start == VAR_DISK_FIRST && p->size == CEPHEUS_DARWIN_BLOCKS &&
 		p->blksz == VAR_BS && info && info->type == PARTITION_TYPE_GPT &&
 		sizeof(info->info.gpt) == sizeof(var_gpt) &&
 		!memcmp(&info->info.gpt, var_gpt, sizeof(var_gpt));

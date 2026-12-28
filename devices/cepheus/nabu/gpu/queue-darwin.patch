@@ -1,0 +1,73 @@
+--- a/drivers/board/adreno.c
++++ b/drivers/board/adreno.c
+@@ -4296,6 +4296,44 @@
+ 	a640_cp_load.busy = a640_cp_load.peak = 0;
+ }
+ 
++/* Adapted 2026-12-24, iPadOS-nabu d625f98 adreno.c gpu_doorbell (APSL-2.0).
++ * Queue latency uses the same 19.2 MHz timebase on both sides of the WPTR write. */
++static uint32_t a640_queue;
++static struct { uint32_t fence, ticks; } a640_doorbell[GPU_TIMES];
++
++static void
++a640_queue_mark(uint32_t fence)
++{
++	if (a640_queue != 1 || !a640_native_runtime_active || !gpu_kept || !gpu_log ||
++	    !gpu_profile || gpu_profile->chip_id != 0x06040001) {
++		return;
++	}
++	uint32_t slot = fence % GPU_TIMES;
++	a640_doorbell[slot].fence = 0;
++	/* Same two external checks used before adopting the native ring. */
++	if (!gpu.base || !gmu.base || !gpucc.base ||
++	    (rd(gmu.base + GMU_SPTPRAC_PWR_CLK_STATUS) & 0xc0) ||
++	    !(rd(gpucc.base + GPUCC_GX_GDSCR) & GDSC_POWER_ON)) {
++		return;
++	}
++	a640_doorbell[slot].ticks = rd(gpu.base + GPU_WORD(CP_ALWAYS_ON_COUNTER));
++	a640_doorbell[slot].fence = fence;
++}
++
++static void
++a640_queue_report(uint32_t fence, uint64_t begin)
++{
++	uint32_t slot = fence % GPU_TIMES;
++	if (a640_queue == 1 && fence && a640_doorbell[slot].fence == fence) {
++		/* Unsigned subtraction tolerates one low-word wrap. */
++		uint32_t ticks = (uint32_t)begin - a640_doorbell[slot].ticks;
++		a640_doorbell[slot].fence = 0;
++		if (ticks < 19200000u * 5) {
++			darwin_tl("tl: a640 q %u doorbell_to_start_us %u\n", fence, ticks * 10 / 192);
++		}
++	}
++}
++
+ /* Add up the times of the submissions the core has finished since this was last done. */
+ static void
+ gpu_times(void)
+@@ -4318,6 +4356,9 @@
+ 		uint64_t begin = times[2 * slot], end = times[2 * slot + 1];
+ 		if (observe && gpu_timed != 0) {
+ 			a640_cp_observe(begin, end);
++			if (end > begin) {
++				a640_queue_report(gpu_timed, begin);
++			}
+ 		}
+ 		if (gpu_timed != 0 && end > begin) {
+ 			static const uint32_t under[6] = { 1920, 4800, 9600, 19200, 38400, 76800 };     /* (19.2 ticks a microsecond) */
+@@ -4462,6 +4503,7 @@
+ 	ring(CORE_SCRATCH_ADDRESS + GPU_FENCE_AT);
+ 	ring(0);
+ 	ring(gpu_fence);
++	a640_queue_mark(gpu_fence);
+ 	ring_send();
+ 	return gpu_fence;
+ }
+@@ -5520,6 +5562,7 @@
+ 		PE_parse_boot_argn("adreno_native", &native, sizeof(native));
+ 		if (native == 7) {
+ 			PE_parse_boot_argn("a640_fence_fast", &a640_fence_fast, sizeof(a640_fence_fast));
++			PE_parse_boot_argn("a640_queue", &a640_queue, sizeof(a640_queue));
+ 		}
+ 		if (PE_parse_boot_argn("fb_te_probe", &te_probe, sizeof(te_probe)) && te_probe == 1 &&
+ 		    strcmp(darwin_board()->name, "cepheus") == 0) {

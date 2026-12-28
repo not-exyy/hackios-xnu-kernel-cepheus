@@ -80,6 +80,12 @@ MAX_STRING_TABLE = 16 << 20
 STAGED_APPS = 'private/var/staged_system_apps/'
 # frameworks whose pictures are wanted whatever their size
 ALL_PICTURES = ('System/Library/PrivateFrameworks/ProgressUI.framework/',)
+# Vision's face networks: the face detectors (anodv4/anodv5), landmarks, the faceprint (facerec_*), faceSemantics and
+# the fingerprint ones, whole -- their .espresso.net/.shape and CPU weights, which the SKIP_EXT rule below would leave
+# out as machine-learning models. Face ID (components/faceid/faceunlockd.m) runs them on the CPU; the IPSW's own
+# image has some nets for the Neural Engine only, their CPU weights come from iOS 16.5 (mkimage26.py FACEID_V165).
+VISION = 'System/Library/Frameworks/Vision.framework/'
+FACE_MODELS = re.compile(r'^[^/]*(anod|face|landmark|fingerprint_144|goldilocks_144)', re.I)
 # ... and asset catalogs: the SF Symbols (UIKit crashes on the first system image without them)
 BIG_CATALOGS = ('System/Library/PrivateFrameworks/SFSymbols.framework/',)
 # taken whole in principle, but not these: big and of no use until much later
@@ -161,6 +167,8 @@ def wanted_file(path, size):
     if path.startswith(('Applications/', HEALTH)):
         return not path.lower().endswith(SKIP_APP_EXT) and '.mlmodelc/' not in path
     if path.startswith(FRAMEWORKS):
+        if path.startswith(VISION) and FACE_MODELS.search(path[len(VISION):]):
+            return True
         if re.search(r'/(XPCServices|Support|Helpers)/', path):
             return size <= 32 << 20 and not path.lower().endswith(('.png', '.car', '.loctable', '.caml'))
         if path.endswith('.car'):

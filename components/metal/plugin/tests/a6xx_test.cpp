@@ -109,9 +109,9 @@ TEST(a6xx_load_state6_word_0) {
     CHECK_EQ(loadState6_0(4, ST6_CONSTANTS, SS6_DIRECT, SB6_CS_SHADER, 3), 0x00f44004u);
     // one IBO descriptor: ST6_IBO (3) << 14 = 0xc000 | 0x20000 | 0x340000 | 1 << 22 = 0x400000
     CHECK_EQ(loadState6_0(0, ST6_IBO, SS6_INDIRECT, SB6_CS_SHADER, 1), 0x0076c000u);
-    // the shader preload is capped at the instruction cache, and that fits the 10-bit NUM_UNIT
-    CHECK_EQ(CP_LOAD_STATE6_0_NUM_UNIT(kInstrCacheSize), 127u << 22);
-    CHECK_EQ(kInstrCacheSize, 127u);
+    // Mesa freedreno_devices.py sets instr_cache_size in a6xx_gen2 (A640) and a6xx_gen4 (A635).
+    CHECK_EQ(kInstrCacheSize, kIsA640 ? 64u : 127u);
+    CHECK_EQ(CP_LOAD_STATE6_0_NUM_UNIT(kInstrCacheSize), (kIsA640 ? 64u : 127u) << 22);
     // the source address: the low word keeps bits 31:2, the high word is whole
     CHECK_EQ(CP_LOAD_STATE6_1_EXT_SRC_ADDR(0x1000), 0x1000u);
     CHECK_EQ(CP_LOAD_STATE6_1_EXT_SRC_ADDR(0x1003), 0x1000u);
@@ -364,7 +364,7 @@ TEST(a6xx_batch_start_words) {
     CHECK_EQ(kStaticState[1].reg, REG_A6XX_SP_FLOAT_CNTL);
     CHECK_EQ(kStaticState[1].value, 0x8u);
     CHECK_EQ(kStaticState[5].reg, REG_A6XX_TPL1_DBG_ECO_CNTL);
-    CHECK_EQ(kStaticState[5].value, 0x05008000u);
+    CHECK_EQ(kStaticState[5].value, kIsA640 ? 0x00008000u : 0x05008000u);
     CHECK_EQ(kStaticState[19].reg, REG_A6XX_SP_MODE_CONTROL);
     CHECK_EQ(kStaticState[19].value, 0x5u);
     CHECK_EQ(kStaticState[23].reg, REG_A6XX_PC_MODE_CNTL);
@@ -381,15 +381,18 @@ TEST(a6xx_batch_start_words) {
     CHECK_EQ(kStaticStateTail[1].reg, 0x8864u);
     CHECK_EQ(kStaticStateTail[1].reg, REG_A6XX_RB_ALPHA_CONTROL);
     CHECK_EQ(kStaticStateTail[1].value, 0u);
-    // every register in the tables is in the A6xx register space, and the magic values are the dev-info decimals
+    // Every register in the table is in the A6xx register space. Magic values from the GPUId(640)
+    // and Adreno 7c+ Gen 3 entries in Mesa's freedreno_devices.py.
     for (const RegWrite& w : kStaticState) {
         CHECK(w.reg >= 0x0e12 && w.reg <= 0xbe04);
     }
-    CHECK_EQ(kMagicTpl1DbgEcoCntl, 83918848u);
+    CHECK_EQ(kMagicTpl1DbgEcoCntl, kIsA640 ? 32768u : 83918848u);
     CHECK_EQ(kMagicRbDbgEcoCntl, 68157440u);
     CHECK_EQ(kMagicVpcDbgEcoCntl, 33554432u);
-    CHECK_EQ(kMagicSpChickenBits, 5120u);
-    CHECK_EQ(kMagicUcheClientPf, 132u);
+    CHECK_EQ(kMagicSpChickenBits, kIsA640 ? 1056u : 5120u);
+    CHECK_EQ(kMagicUcheClientPf, kIsA640 ? 4u : 132u);
+    CHECK_EQ(kMagicSpDbgEcoCntl, kIsA640 ? 0u : 6u);
+    CHECK_EQ(kMagicRbUnknown8E01, kIsA640 ? 1u : 0u);
     CHECK_EQ(kBorderColorBytes, 32768u);
 }
 
@@ -649,11 +652,12 @@ TEST(a6xx_first_draw_pass_and_viewport_words) {
     CHECK_EQ(regXY(0, 1), 0x10000u);
     CHECK_EQ(scissorXY(0xffff, 0xffff), 0xffffffffu);
     CHECK_EQ(regXY(0x3fff, 0x3fff), 0x3fff3fffu);
-    // GRAS/RB_BIN_CONTROL for a sysmem pass: BUFFERS_LOCATION(3) << 22 = 0x00c00000; turnip's LRZ_FEEDBACK_ZMODE_MASK(3) << 24
-    // adds 0x03000000 (render::Options::binControlLrzFeedback)
-    CHECK_EQ(binControlSysmem(false), 0x00c00000u);
-    CHECK_EQ(binControlSysmem(true), 0x03c00000u);
-    CHECK_EQ(binControlSysmem(false), A6XX_RB_BIN_CONTROL_BUFFERS_LOCATION(BUFFERS_IN_SYSMEM));
+    // Turnip's tu_cmd_buffer.cc sets BUFFERS_LOCATION(3) << 22 for sysmem. A640 lacks LRZ feedback,
+    // so bit 21 disables LRZ writes even when feedback is requested. A635 can set the mask (3 << 24).
+    CHECK_EQ(binControlSysmem(false), kIsA640 ? 0x00e00000u : 0x00c00000u);
+    CHECK_EQ(binControlSysmem(true), kIsA640 ? 0x00e00000u : 0x03c00000u);
+    CHECK_EQ(binControlSysmem(false), A6XX_RB_BIN_CONTROL_BUFFERS_LOCATION(BUFFERS_IN_SYSMEM) |
+                                     (kIsA640 ? A6XX_RB_BIN_CONTROL_FORCE_LRZ_WRITE_DIS : 0u));
     // a binning pass with 32x16 bins, for the twin: BINW(32) = 32 >> 5 = 1, BINH(16) = 16 >> 4 = 1 << 8, RENDER_MODE(1) << 18
     CHECK_EQ(binControl(BINNING_PASS, BUFFERS_IN_GMEM, LRZ_FEEDBACK_NONE, 32, 16), 0x00040101u);
     CHECK_EQ(A6XX_GRAS_BIN_CONTROL_BINW__SCALE, 5u);
@@ -743,7 +747,7 @@ TEST(a6xx_first_draw_program_words) {
     CHECK_EQ(hlsqFsCntl0(THREAD128, true), 0x3u);
     CHECK_EQ(hlsqFsCntl0(THREAD64, false), 0u);
     // the stage loads: NUM_UNIT is capped at the instruction cache, as compute's is
-    CHECK_EQ(CP_LOAD_STATE6_0_NUM_UNIT(kInstrCacheSize), 127u << 22);
+    CHECK_EQ(CP_LOAD_STATE6_0_NUM_UNIT(kInstrCacheSize), (kIsA640 ? 64u : 127u) << 22);
     // the private memory words are the compute ones' twins (same scales)
     CHECK_EQ(A6XX_SP_VS_PVT_MEM_PARAM_MEMSIZEPERITEM(512), 1u);
     CHECK_EQ(A6XX_SP_FS_PVT_MEM_SIZE_TOTALPVTMEMSIZE(0x1000), 1u);

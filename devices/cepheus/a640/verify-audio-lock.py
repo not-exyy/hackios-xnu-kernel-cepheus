@@ -12,10 +12,24 @@ PHASE = re.compile(r'tl: p ([45]) 1 0 0 at (\d+)')
 PLAY = re.compile(r'sound: Darwin plays: the amplifiers are started at .*? UTC '
                   r'\((\d+\.\d) s after the kernel began\)')
 PEAK = re.compile(r'sound: the guard until the amplifiers stopped: peaks in (\d+), out (\d+) ')
+PERIODIC_PEAK = re.compile(r'sound: the guard, 5 s: peaks in (\d+), out (\d+) ')
 FAULTS = ('amplifier held in reset', 'sound: THE AMPLIFIERS DID NOT START',
           'sound: THE AMPLIFIERS ARE GIVEN UP ON')
 HAL_EVENT = re.compile(r'CEPHEUS_HAL (initialized|speaker_start|speaker_stop) pid=(\d+) '
                        r'(?:(?:device_open=([01]))(?: error=(\d+))?|frames=(\d+) refused=(\d+) peak=(\d+))')
+
+
+def guard_window(span, ready, quiet, off):
+    """Keep both peaks from one window in this amp cycle, including longer sounds."""
+    # Guard counters reset after each five-second report. The final partial
+    # interval may contain only filter decay during the three seconds of silence.
+    final = PEAK.search(span, quiet, off)
+    if final is None or PLAY.search(span, ready, off):
+        return None
+    for window in [final, *PERIODIC_PEAK.finditer(span, ready, quiet)]:
+        if all(0 < int(value) <= 32768 for value in window.groups()):
+            return window
+    return None
 
 
 def driver_activity(log):
@@ -82,19 +96,20 @@ def correlate(log, hal_only=False):
             for span in log[init:].split(player)[1:]:
                 stop = re.search(rf'CEPHEUS_HAL speaker_stop pid={pid} frames=(\d+) refused=0 peak=(\d+)', span)
                 start = PLAY.search(span)
-                peak = PEAK.search(span)
-                if not stop or not start or not peak or not start.start() < stop.start() < peak.start():
+                if not stop or not start or not start.start() < stop.start():
                     continue
                 amp = span.find('cs35l41: STARTED (')
                 ready = span.find('sound: the amplifiers are up ')
                 quiet = span.find('sound: three seconds of silence: the amplifiers are stopped')
                 off = span.find('cs35l41: stopped, muted and powered down')
-                if not start.start() < amp < ready < quiet < off or peak.start() < ready:
+                if not start.start() < amp < ready < quiet < off or stop.start() > quiet:
                     continue
-                if int(stop[1]) and all(0 < int(level) <= 32768 for level in (stop[2], peak[1], peak[2])):
+                peak = guard_window(span, ready, quiet, off)
+                if peak and int(stop[1]) and 0 < int(stop[2]) <= 32768:
                     return dict(result, verified=True, reason='audiomxd delivered guarded nonzero PCM to the speaker path',
                                 pid=int(pid), frames=int(stop[1]), hal_peak=int(stop[2]), guard_peak_in=int(peak[1]),
-                                guard_peak_out=int(peak[2]), amplifier_start_s=float(start[1]))
+                                guard_peak_out=int(peak[2]), guard_window='final' if peak.re == PEAK else '5 s',
+                                amplifier_start_s=float(start[1]))
         return dict(result, reason='no complete non-silent audiomxd and amplifier cycle')
     if [m[1] for m in events] != list('4545'):
         times = [int(value) for value in re.findall(r'tl: f fence \d+ at (\d+)', log)]
@@ -122,12 +137,11 @@ def correlate(log, hal_only=False):
     positions = [span.find(mark) for mark in marks]
     if min(positions) < 0 or positions != sorted(positions):
         return dict(result, reason='incomplete amplifier start or shutdown')
-    peak = PEAK.search(span)
-    if peak is None or peak.start() < positions[1]:
-        return dict(result, reason='missing speaker guard measurements')
-    result['guard_peak_in'], result['guard_peak_out'] = map(int, peak.groups())
-    if not (0 < result['guard_peak_in'] <= 32768 and 0 < result['guard_peak_out'] <= 32768):
+    peak = guard_window(span, *positions[1:])
+    if peak is None:
         return dict(result, reason='no nonzero signal measured at the speaker guard')
+    result['guard_peak_in'], result['guard_peak_out'] = map(int, peak.groups())
+    result['guard_window'] = 'final' if peak.re == PEAK else '5 s'
     if not result['sleep_mode']:
         return dict(result, reason='audio seen but no display sleep event at lock')
     return dict(result, verified=True, reason='lock correlated with nonzero guarded PCM and a complete amplifier cycle')

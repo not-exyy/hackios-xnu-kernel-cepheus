@@ -14,6 +14,10 @@
 #include <stdint.h>
 #include "../../../userland/userland/src/board/camera.h"
 
+#if defined(HAKIOS_CEPHEUS_VIDEO) && (defined(HAKIOS_CEPHEUS_FRONT_ONLY) || defined(HAKIOS_CEPHEUS_REAR))
+bool cepheus_video_frame(const struct hakios_camera_frame *f);
+#endif
+
 struct isp_stats {
 	double          mean[3];        /* R, G, B above black, in 10-bit steps */
 	double          bright;         /* the level of green that 1 % of the cells are above */
@@ -69,6 +73,10 @@ struct isp_tuning {
 };
 
 struct isp {
+#if defined(HAKIOS_CEPHEUS_VIDEO) && (defined(HAKIOS_CEPHEUS_FRONT_ONLY) || defined(HAKIOS_CEPHEUS_REAR))
+	uint8_t *video_history;     /* tightly packed 1280x720 NV12, owned by this stream */
+	bool history_valid;
+#endif
 	float           wb[3];          /* the white balance's gains, green 1 */
 	float           digital;        /* more gain, for what AE cannot reach with the sensor's */
 	float           zoom;           /* the picture is the middle 1/zoom of the sensor each way (1: the whole of it) */
@@ -95,7 +103,7 @@ bool isp_frame_readable(const struct hakios_camera_frame *f);
  * the same scene at any exposure the same; and green's mean level there (level, may be NULL).
  */
 float isp_sharpness(const struct hakios_camera_frame *f, const uint8_t *raw, float x0, float y0, float x1, float y1, float *level);
-/* the levels, from every 8th cell of every 8th pair of lines (with the processor's lens shading and white balance, if isp) */
+/* the levels, from a grid of cells (step 8, or 16 for supported Mi 9 video modes) (with the processor's lens shading and white balance, if isp) */
 void isp_measure(const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw, struct isp_stats *s);
 /* the exposure for the frames to come: true, and the command filled in, when it should change */
 bool isp_ae(struct isp *isp, const struct hakios_camera_frame *f, const struct isp_stats *s, struct hakios_camera_command *c);

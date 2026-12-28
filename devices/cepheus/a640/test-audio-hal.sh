@@ -20,10 +20,23 @@ for variant in default ios27 ios27-diagnostic; do
     if [[ $variant = ios27-diagnostic ]]; then defines+=(-DHAKIOS_AUDIO_DIAGNOSTIC); fi
     echo "Testing $variant"
     clang -std=gnu11 -Wall -Wextra -Werror -Wno-multichar -O2 -pthread \
-        -fsanitize=address,undefined -fno-sanitize-recover=all -I"$scratch" "${defines[@]}" \
+        -fsanitize=address,undefined -fno-sanitize-recover=all -I"$scratch" ${defines[@]+"${defines[@]}"} \
         "$repo/workbench/audio_plugin_test.c" -o "$scratch/test" -lm
     "$scratch/test" | while read -r scenario; do
         "$scratch/test" "$scenario"
     done
 done
 python3 "$here/test-audio-lock.py"
+if [[ $(uname -s) = Darwin ]]; then
+    echo "Testing ringtone and alert mounts with simulated filesystems"
+    echo 'static const struct resource_file ringtone_files[] = {{0}};' > "$scratch/native-ca-ringtones-table.h"
+    echo 'static const struct resource_file alert_tone_files[] = {{0}};' > "$scratch/native-ca-alert-tones-table.h"
+    clang -std=gnu11 -Wall -Wextra -Werror -Wno-deprecated-declarations -O2 \
+        -fsanitize=address,undefined -fno-sanitize-recover=all -I"$scratch" \
+        "$here/test-audio-mount.c" -o "$scratch/test-mount"
+    "$scratch/test-mount" 2>"$scratch/mount.log" || { cat "$scratch/mount.log" >&2; exit 1; }
+    clang -Wall -Wextra -Werror -fobjc-arc -framework Foundation \
+        -fsanitize=address,undefined -fno-sanitize-recover=all \
+        "$here/test-ringtone-preview.m" -o "$scratch/test-preview"
+    "$scratch/test-preview" 2>"$scratch/preview.log" || { cat "$scratch/preview.log" >&2; exit 1; }
+fi

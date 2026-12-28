@@ -4,6 +4,10 @@ import argparse
 import hashlib
 import re
 import subprocess
+import shutil
+import struct
+import runpy
+from functools import cache
 from pathlib import Path
 
 parser = argparse.ArgumentParser(description=__doc__)
@@ -17,8 +21,24 @@ def require(condition, message):
         raise SystemExit(message)
 
 
+@cache
+def local_tree():
+    # The macOS host may have no dtc installation. Use the same binary reader
+    # as the WCN3990 board check, restricted to this pinned input file.
+    reader = Path(__file__).resolve().parents[1] / "nabu/wifi/check_dtb.py"
+    return runpy.run_path(str(reader))["tree"](args.dtb.read_bytes())
+
+
 def prop(*argv):
-    return subprocess.check_output(["fdtget", *argv], text=True).split()
+    if shutil.which("fdtget"):
+        return subprocess.check_output(["fdtget", *argv], text=True).split()
+    tree = local_tree()
+    if argv[:2] == ("-l", args.dtb):
+        prefix = argv[2] + "/"
+        return [p[len(prefix):] for p in tree if p.startswith(prefix) and "/" not in p[len(prefix):]]
+    require(argv[:3] == ("-t", "x", args.dtb), "Unsupported DTB access")
+    data = tree[argv[3]][argv[4]]
+    return [format(n, "x") for n, in struct.iter_unpack(">I", data)]
 
 
 def cells(node, name):

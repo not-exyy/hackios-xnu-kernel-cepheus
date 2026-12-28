@@ -10,6 +10,7 @@
 #include <unistd.h>
 
 #include "fakekernel.h"
+#include "spmi_model.h"
 
 extern char log_text[];
 
@@ -37,6 +38,12 @@ struct cache {
 static _Alignas(16) uint8_t page[PAGE];
 static struct cache *const cache = (struct cache *)(void *)(page + (CACHE_PA & (PAGE - 1)));
 static unsigned mapped, mapped_elsewhere;
+static unsigned bus_held;
+
+uint32_t hakios_test_rd(vm_offset_t address) { return spmi_model_rd(address); }
+void hakios_test_wr(vm_offset_t address, uint32_t value) { spmi_model_wr(address, value); }
+void hakios_spmi_lock(void) { bus_held++; }
+void hakios_spmi_unlock(void) { bus_held--; }
 
 vm_offset_t
 ml_io_map(vm_offset_t phys, vm_size_t size)
@@ -44,6 +51,9 @@ ml_io_map(vm_offset_t phys, vm_size_t size)
 	if (phys == (CACHE_PA & ~(PAGE - 1)) && size == PAGE) {
 		mapped++;
 		return (vm_offset_t)page;
+	}
+	if (phys == spmi.core || phys == spmi.cnfg || phys == spmi.observer) {
+		return phys;
 	}
 	mapped_elsewhere++;
 	fprintf(stderr, "MODEL: %#lx mapped, which is not the page of the loader's cache\n", (unsigned long)phys);
@@ -124,6 +134,7 @@ static int said_while_reported(const char *format, ...) __attribute__((format(pr
 /* the driver's includes are the kernel's: the fake kernel answers for them */
 #pragma GCC diagnostic ignored "-Wformat"
 #define KERNEL 1
+#define HAKIOS_MMIO_TEST 1
 #include "board/board.c"
 #include "board/log.h"                  /* (the driver's own, here first: its hakios_say() is the one below) */
 #define hakios_say said_while_reported
@@ -1129,6 +1140,58 @@ time_asked_for_none(void)
 	CHECK(told()->charge_uah == 2500000 && s("battery_soc") == 63, "the rest as ever");
 }
 
+static void
+cepheus_gauge_and_usb(void)
+{
+	static struct spmi_peripheral blocks[] = {
+		{.id = 0x210}, {.id = 0x211}, {.id = 0x212}, {.id = 0x213}, {.id = 0x240}, {.id = 0x241}, {.id = 0x215},
+	};
+	board = "cepheus";
+	const struct hakios_board *b = hakios_board();
+	spmi.core = b->spmi.core;
+	spmi.cnfg = b->spmi.cnfg;
+	spmi.ee = b->spmi.ee;
+	spmi.observer = b->spmi.observer + 0x10000 * spmi.ee;
+	for (unsigned n = 0; n < sizeof(blocks) / sizeof(blocks[0]); n++) {
+		spmi_channel(n, &blocks[n], spmi.ee);
+	}
+	blocks[CEPH_SOC].reg[0x05] = 0x10;
+	blocks[CEPH_BATT_INFO].reg[0x05] = 0x11;
+	blocks[CEPH_SOC].reg[0x09] = blocks[CEPH_SOC].reg[0x0a] = 230;
+	uint8_t *info = blocks[CEPH_BATT_INFO].reg;
+	const uint8_t sample[] = {0x73, 0x8d, 0x00, 0xfc};
+	memcpy(info + 0xa0, sample, sizeof(sample));
+	memcpy(info + 0xa6, sample, sizeof(sample));
+	blocks[CEPH_USBIN].reg[0x10] = 0x10;
+	blocks[CEPH_USBIN].reg[0x07] = 1;
+	blocks[CEPH_USBIN].reg[0x08] = 4;
+	blocks[CEPH_DCDC].reg[0x0b] = 0x11;
+	blocks[CEPH_CHGR].reg[0x06] = 3;
+	CHECK(cepheus_battery_map(), "found PM8150B gauge and charger blocks");
+	CHECK(cepheus_battery_poll() && reported == 1, "first hardware sample published");
+	CHECK(told()->percent_hundredths == 9000 && told()->voltage_uv == 4420276 && told()->current_ua == 499999,
+	    "gauge conversion: %d / %d / %d", told()->percent_hundredths, told()->voltage_uv, told()->current_ua);
+	CHECK(told()->status == 1 && told()->usb_type == 3 && !s("battery_from_dsp"), "charging over a CDP port");
+	blocks[CEPH_DCDC].reg[0x0b] = 0x51;
+	CHECK(cepheus_battery_poll() && told()->status == 3 && told()->external, "suspended USB is attached and idle");
+	blocks[CEPH_DCDC].reg[0x0b] = 0x11;
+	blocks[CEPH_CHGR].reg[0x0d] = 8;
+	CHECK(cepheus_battery_poll() && told()->status == 3, "thermal inhibit takes precedence over current");
+	blocks[CEPH_CHGR].reg[0x0d] = 0;
+	blocks[CEPH_CHGR].reg[0x06] = 5;
+	blocks[CEPH_SOC].reg[0x09] = blocks[CEPH_SOC].reg[0x0a] = 255;
+	CHECK(cepheus_battery_poll() && told()->status == 4 && told()->percent_hundredths == 10000,
+	    "terminated full battery");
+	blocks[CEPH_USBIN].reg[0x10] = 0;
+	info[0xa3] = info[0xa9] = 4;
+	CHECK(cepheus_battery_poll() && told()->status == 2 && !told()->external && told()->current_ua < 0,
+	    "stable unplugged reading with negative battery current");
+	const unsigned before = reported;
+	blocks[CEPH_SOC].reg[0x0a]--;
+	CHECK(!cepheus_battery_poll() && reported == before, "mismatching SOC shadow is rejected");
+	CHECK(spmi.writes == 0 && spmi.elsewhere == 0 && bus_held == 0, "SPMI observer reads only");
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1148,6 +1211,7 @@ main(int argc, char **argv)
 		{ "time_arithmetic", time_arithmetic }, { "time_to_empty", time_to_empty }, { "time_to_full", time_to_full },
 		{ "time_not_said", time_not_said }, { "time_without_a_charge", time_without_a_charge },
 		{ "time_asked_for_none", time_asked_for_none },
+		{ "cepheus_gauge_and_usb", cepheus_gauge_and_usb },
 	};
 
 	if (argc < 2) {

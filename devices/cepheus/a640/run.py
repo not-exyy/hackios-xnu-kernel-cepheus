@@ -16,12 +16,28 @@ parser.add_argument('out', type=Path)
 parser.add_argument('--return-current', action='store_true', help='end the currently running RAM session before boot')
 parser.add_argument('--write-var-store', action='store_true', help='use the archive-only writable UFS profile')
 parser.add_argument('--continuous', action='store_true', help='use the renewable Metal session with manual stop')
+parser.add_argument('--return-after', type=int, help='override the return timer of a finite read-only run')
 parser.add_argument('--capture-after', type=int, default=30)
 args = parser.parse_args()
 if not 10 <= args.capture_after <= 300:
     parser.error('capture delay must be between 10 and 300 seconds')
+if args.return_after is not None and (args.continuous or args.write_var_store or
+                                      not args.capture_after + 10 <= args.return_after <= 420):
+    parser.error('the return timer override requires a read-only run and at least ten seconds after capture')
 kit, out = args.kit.resolve(), args.out.resolve()
 manifest = json.loads((kit/'manifest.json').read_text())
+words = set(manifest.get('bootargs', '').split())
+if 'a640_interactive=1' in words or manifest.get('interactive_gpu'):
+    if (not args.continuous or args.write_var_store or manifest.get('storage_write') is not None or
+            manifest.get('automatic_ui_input') is not False or manifest.get('interactive_gpu') is not True or ('a640_replay=1' in words) != ('input_replay' in manifest) or
+            not {'a640_interactive=1', 'thermal=2', 'a640_touch_boost=1', 'ufs_write=0', 'touchscreen=1'} <= words):
+        parser.error('Touch DCVS requires the continuous read-only Metal kit')
+# Reject the normal 420 s native-ca timer before changing the phone's USB state.
+if {'a640_dcvs=1', 'a640_dcvs=2', 'a640_sweep=5', 'a640_bw=1', 'a640_bench=1', 'a640_ui_only=1', 'a640_physical=1', 'a640_soak=180'}.intersection(manifest.get('bootargs', '').split()):
+    if (args.return_after != 265 or args.write_var_store or args.continuous or
+            manifest.get('return_after_seconds') != 265 or manifest.get('lease_seconds') != 300 or
+            manifest.get('storage_write') is not None or manifest.get('continuous_session') is not False):
+        parser.error('A640 DCVS requires the read-only 300 s RX2 kit and --return-after 265')
 if args.continuous and (manifest['stage'] != 'native-ca' or manifest.get('continuous_session') is not True or
                         'gpu_lease_renew=1' not in manifest['bootargs'].split()):
     parser.error('Continuous Metal requires a renewable-session kit')
@@ -79,7 +95,8 @@ if devices[0].split()[0] == 'xnuloader':
             time.sleep(.5)
     if result() not in ('idle','returned'):
         sys.exit('Loader is not ready')
-seconds = '0' if args.continuous else '265' if args.write_var_store else '420' if manifest['stage'] in ('native-ca', 'ca-software') else '180'
+seconds = str(args.return_after) if args.return_after is not None else (
+    '0' if args.continuous else '265' if args.write_var_store else '420' if manifest['stage'] in ('native-ca', 'ca-software') else '180')
 boot = [sys.executable, here/'boot-ufs.py', kit, '--seconds', seconds, '--out', out]
 if args.write_var_store:
     boot.append('--write-var-store')
@@ -91,7 +108,28 @@ while remaining:
     time.sleep(step)
     remaining -= step
 capture = subprocess.run([sys.executable,here/'capture-live.py',out/'live'])
-summary = subprocess.run([sys.executable,here/'a640/result.py',out,'--kit',kit])
+proof = [sys.executable, here/'a640/result.py', out, '--kit', kit]
+if manifest.get('continuous_session') is True and not args.continuous and not args.write_var_store:
+    proof.append('--timed-read-only')
+summary = subprocess.run(proof)
+if 'a640_soak=180' in manifest.get('bootargs', '').split():
+    # The long pre-client test deliberately defers launchd. Preserve the
+    # compositor verdict in result.json, and require the complete 180 s
+    # trace independently even if normal compositor evidence is present.
+    if capture.returncode or summary.returncode not in (0, 1):
+        sys.exit(capture.returncode or summary.returncode)
+    report = json.loads((out/'result.json').read_text())
+    if not report.get('evidence_verified') or report['diagnostic']['verdict'] not in (
+            'inconclusive', 'ca_compositor_verified'):
+        sys.exit('Unverified capture or unexpected GPU outcome')
+    checker = here/'nabu/gpu/check-bench.py'
+    result = subprocess.run([sys.executable, checker, out, '--kit', kit], stdout=subprocess.PIPE, check=True)
+    data = json.loads(result.stdout)
+    if data['load'][1]['elapsed_us'] < 180000000 or data['load'][1]['stop'] != 'time':
+        sys.exit('Incomplete 585 MHz soak')
+    (out/'live/bench.json').write_bytes(result.stdout)
+    print('Verified 180 s GPU load. Compositor result:', report['diagnostic']['verdict'])
+    sys.exit(0)
 if not summary.returncode:
     diagnostic = json.loads((out/'result.json').read_text())['diagnostic']
     if manifest['stage'] in ('native-ca', 'ca-software'):

@@ -42,7 +42,7 @@
  		return EFI_INVALID_PARAMETER;
 -	if (this->media->read_only)
 +	if (!this->media || this->media->read_only || !this->media->logical_partition ||
-+	    this->media->block_size != VAR_BS || this->media->last_block != 8389114 ||
++	    this->media->block_size != VAR_BS || this->media->last_block != CEPHEUS_DARWIN_BLOCKS - 1 ||
 +	    !buffer || !var_range(lba, buffer_size))
  		return EFI_WRITE_PROTECTED;
  	/* TODO: check for media changes */

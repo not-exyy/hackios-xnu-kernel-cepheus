@@ -1,0 +1,112 @@
+--- a/drivers/board/thermal.c
++++ b/drivers/board/thermal.c
+@@ -138,6 +138,7 @@
+  * that is not wired up: it is one whose temperature is not known this look -- and it may well be the hottest, the one
+  * the phone was held back for. Its silence is no reason to give anything back (th_thread).
+  */
++/* The GX caller and the thermal thread may discover sensors concurrently. */
+ static bool answered[TH_CONTROLLERS * TH_SENSORS];
+ 
+ /*
+@@ -161,8 +162,8 @@
+ 				t = th_tsens_tenths(rd(tsens[c] + TSENS_STATUS(s)));
+ 			}
+ 			if (t != TH_NONE) {
+-				answered[n] = true;
+-			} else if (answered[n]) {
++				__atomic_store_n(&answered[n], true, __ATOMIC_RELAXED);
++			} else if (__atomic_load_n(&answered[n], __ATOMIC_RELAXED)) {
+ 				(*silent)++;
+ 			}
+ 			readings[n++] = t;
+@@ -261,9 +262,10 @@
+ static uint32_t period_ms = PERIOD_MS;          /* boot-arg th_period_ms (100 to 10000) */
+ 
+ static int poke;
+-static bool gx_started;
++static bool gx_started, gx_stopped;
+ static void (*gx_stop)(void);
+ bool darwin_thermal_gx_preflight(void (*stop)(void));
++bool darwin_thermal_gx_sample(int32_t *tenths);
+ 
+ /* Safety stop for a bounded diagnostic. Observe the same read-only TSENS
+  * stream as thermal=1. Never select a frequency row or alter the governor. */
+@@ -274,13 +276,61 @@
+ 
+ 	for (unsigned c = 0; c < 2; c++) {
+ 		for (unsigned i = 0; i < TH_SENSORS; i++) {
+-			if (answered[c * TH_SENSORS + i]) {
++			if (__atomic_load_n(&answered[c * TH_SENSORS + i], __ATOMIC_RELAXED)) {
+ 				banks++;
+ 				break;
+ 			}
+ 		}
+ 	}
+ 	return banks == 2 && !silent && t >= 0 && t < (startup ? 620 : 700);
++}
++
++/*
++ * Short native GX transitions can finish inside the observer's one-second
++ * period. Read both banks now, without changing its cached temperature.
++ * Reject any missing previously seen channel. Unwired slots never report
++ * valid data. Keep a complete over-limit reading for the caller's log.
++ */
++bool
++darwin_thermal_gx_sample(int32_t *tenths)
++{
++	int32_t hot = TH_NONE;
++
++	if (!tenths)
++		return false;
++	*tenths = TH_NONE;
++	if (!gx_started || !gx_stop || mode != 1 || !tsens[0] || !tsens[1] ||
++	    __atomic_load_n(&gx_stopped, __ATOMIC_ACQUIRE))
++		return false;
++	for (unsigned c = 0; c < 2; c++) {
++		bool valid = false;
++		for (unsigned s = 0; s < TH_SENSORS; s++) {
++			const unsigned n = c * TH_SENSORS + s;
++			int32_t t = TH_NONE;
++
++			for (unsigned again = 0; again < 4 && t == TH_NONE; again++) {
++				uint32_t status = rd(tsens[c] + TSENS_STATUS(s));
++				if (status == UINT32_MAX)
++					return false;
++				t = th_tsens_tenths(status);
++			}
++			if (t == TH_NONE) {
++				if (__atomic_load_n(&answered[n], __ATOMIC_RELAXED))
++					return false;
++				continue;
++			}
++			__atomic_store_n(&answered[n], true, __ATOMIC_RELAXED);
++			valid = true;
++			if (t > hot)
++				hot = t;
++		}
++		if (!valid)
++			return false;
++	}
++	if (__atomic_load_n(&gx_stopped, __ATOMIC_ACQUIRE))
++		return false;
++	*tenths = hot;
++	return gx_sample_ok(hot, 0, false);
+ }
+ 
+ /*
+@@ -850,6 +900,7 @@
+ 		}
+ #endif
+ 		if (gx_stop && !gx_sample_ok(t, silent, false)) {
++			__atomic_store_n(&gx_stopped, true, __ATOMIC_RELEASE);
+ 			gx_stop();
+ 			say("thermal: GX diagnostic stop, hottest %d sensor %u silent %u\n", t, which, silent);
+ 			return;
+@@ -1118,6 +1169,7 @@
+ void
+ darwin_thermal_quiesce(void)
+ {
++	__atomic_store_n(&gx_stopped, true, __ATOMIC_RELEASE);
+ #if __has_include("a640-native/native-engine.h") || defined(DARWIN_OSM_MODEL)
+ 	darwin_thermal_osm_restore();
+ #endif

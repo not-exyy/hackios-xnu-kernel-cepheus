@@ -833,7 +833,7 @@ layer_filter(id filter, const char *what, int depth)
 static void
 layer_line(id layer, const char *role, int depth)
 {
-	CGRect frame = SEND(CGRect, layer, "frame");
+	struct { double x, y, w, h; } frame = SEND(typeof(frame), layer, "frame");
 	const char *class_name = object_getClassName(layer);
 	id contents = SEND(id, layer, "contents"), filters = SEND(id, layer, "filters"), mask = SEND(id, layer, "mask");
 	id compositing = SEND(id, layer, "compositingFilter"), sublayers = SEND(id, layer, "sublayers");
@@ -944,7 +944,7 @@ layer_line(id layer, const char *role, int depth)
 		}
 	}
 	say("hakios: layers%s: %*s%s%s %p \"%s\" %g,%g %gx%g opacity %g%s\n", layers_of, 2 * depth, "", role, class_name, (void *)layer,
-	    text_of(SEND(id, layer, "name")), frame.origin.x, frame.origin.y, frame.size.width, frame.size.height, (double)SEND(float, layer, "opacity"), more);
+	    text_of(SEND(id, layer, "name")), frame.x, frame.y, frame.w, frame.h, (double)SEND(float, layer, "opacity"), more);
 	for (long i = 0; filters != NULL && i < SEND(long, filters, "count"); i++) {
 		layer_filter(SEND1(id, filters, "objectAtIndex:", long, i), "filter", depth);
 	}
@@ -1503,6 +1503,28 @@ typedef struct { unsigned long location, length; } index_range;
 static Class root_folder_view, icon_view_class;
 static id every_cell;
 static SEL icon_location;
+#ifdef HAKIOS_SB_PORT_ABI_24B156
+/* The two root locations share the optimized visibility path. Other
+ * locations use SpringBoard's own visibility in scoped mode. */
+static bool root_visibility_only;
+static bool
+root_widget_location(id location)
+{
+	return root_visibility_only && CFEqual((CFStringRef)location, CFSTR("SBIconLocationRootWithWidgets"));
+}
+
+static bool
+page_visibility_applies(id view, const char *selector)
+{
+	if (!root_visibility_only) return true;
+	id location = SEND(id, view, selector);
+	return location != nil && CFGetTypeID((CFTypeRef)location) == CFStringGetTypeID() &&
+	    (CFEqual((CFStringRef)location, CFSTR("SBIconLocationRoot")) || root_widget_location(location));
+}
+#else
+#define root_widget_location(location) false
+#define page_visibility_applies(view, selector) true
+#endif
 static void (*original_set_cell_visibility)(id, SEL, long, id, id);
 static void (*original_idle_until)(id, SEL, uint64_t);
 static void (*original_update_visible_cells)(id, SEL, BOOL, long, id);
@@ -1527,7 +1549,8 @@ set_cell_visibility(id self, SEL selector, long cells, id visible, id prefetched
 	id location = ((id (*)(id, SEL))objc_msgSend)(self, icon_location);
 
 	if (location != nil && CFGetTypeID((CFTypeRef)location) == CFStringGetTypeID() &&
-	    CFEqual((CFStringRef)location, CFSTR("SBIconLocationRoot"))) {
+	    (CFEqual((CFStringRef)location, CFSTR("SBIconLocationRoot")) ||
+	    root_widget_location(location))) {
 		prefetched = every_cell;
 	}
 	original_set_cell_visibility(self, selector, cells, visible, prefetched);
@@ -1571,7 +1594,8 @@ update_icon_view_visibility(id self, SEL selector)
 static void
 set_list_visibility(id self, SEL selector, long visibility)
 {
-	if (updating_cells_visibility == 0 && (visibility == 1 || visibility == 2)) {
+	if (updating_cells_visibility == 0 && (visibility == 1 || visibility == 2) &&
+	    page_visibility_applies(self, "iconLocation")) {
 		visibility = 0;
 	}
 	original_set_list_visibility(self, selector, visibility);
@@ -1580,8 +1604,9 @@ set_list_visibility(id self, SEL selector, long visibility)
 static void
 set_icon_visibility(id self, SEL selector, long visibility)
 {
-	if ((updating_cells_visibility == 0 && (visibility == 1 || visibility == 2)) ||
-	    (visibility == 3 && object_getClass(self) == icon_view_class)) {
+	if (((updating_cells_visibility == 0 && (visibility == 1 || visibility == 2)) ||
+	    (visibility == 3 && object_getClass(self) == icon_view_class)) &&
+	    page_visibility_applies(self, "location")) {
 		visibility = 0;
 	}
 	original_set_icon_visibility(self, selector, visibility);
@@ -1604,6 +1629,7 @@ effective_visibility(id self, SEL selector)
 	long visibility = original_effective_visibility(self, selector);
 
 	if (visibility == 1 && object_getClass(self) == icon_view_class &&
+	    page_visibility_applies(self, "location") &&
 	    ((id (*)(id, SEL))objc_msgSend)(self, custom_controller) != nil &&
 	    ((long (*)(id, SEL))objc_msgSend)(self, sel_registerName("contentVisibility")) == 0) {
 		visibility = 0;
@@ -1847,7 +1873,11 @@ sb_clip_hold_install(void)
 }
 
 #ifdef HAKIOS_SB_PORT_ABI_24B156
+#include "cepheus_app_close_shape.h"
 #include "cepheus_button_ui.h"
+#include "cepheus_widget_retry.h"
+#include "cepheus_today_prewarm.h"
+#include "cepheus_status_reuse.h"
 #endif
 
 __attribute__((constructor))
@@ -1952,6 +1982,12 @@ hakios_springboard_init(void)
 	battery_lvl = (IMP)original_battery_level;
 	battery_st  = (IMP)original_battery_state;
 	sb_clip_hold_install();
+#ifdef HAKIOS_SB_PORT_ABI_24B156
+	cepheus_close_shape_install();
+	cepheus_widget_retry_install();
+	cepheus_today_prewarm_install();
+	cepheus_status_reuse_install();
+#endif
 	say("hakios: SpringBoard: activation %s, setup assistant %s, application snapshots %s, the side button's long press %s, "
 	    "battery level %s, battery state %s, poster switcher %s\n",
 	    activation ? "answered here" : "NOT replaced", original_set_setup_required_reason ? "refused" : "NOT replaced",

@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "../arch/arm64/boot/efi.h"
+#include "../arch/arm64/boot/src/block_page.h"
 
 static efi_boot_services services, *BS = &services;
 static const void *running_live;
@@ -19,6 +20,14 @@ static uint64_t ticks;
 #define print(...) ((void)0)
 static void wdt_pet(void) { ++pets; }
 static void block_poll(void) { ++block_polls; }
+static unsigned stages[WATCH_USB_WDT + 1], last_stage, last_detail;
+static void watch_stage(uint32_t stage, uint32_t detail)
+{
+	assert(running_live && stage >= WATCH_USB_RX && stage <= WATCH_USB_WDT);
+	++stages[stage];
+	last_stage = stage;
+	last_detail = detail;
+}
 #include "../arch/arm64/boot/src/usb.c"
 
 static usb_device_protocol controller;
@@ -225,12 +234,27 @@ static void upload_timeout(void)
 	silent_cancel = 1;
 	assert(usb_tx((uint8_t *)"OKAY", 4) < 0);
 	assert(aborts_in == 1 && !tx.buf && block_polls > 0 && pets > 0);
+	assert(stages[WATCH_USB_WAIT] && stages[WATCH_USB_WDT] == pets);
+	assert(last_stage == WATCH_USB_WAIT && last_detail == USB_EP_IN);
 	/* A delayed completion for the abandoned IN must not finish a new send. */
 	void *old = usb_tx_buf[usb_tx_slot ^ 1];
 	notify(USB_EP_IN, UsbDeviceTransferStatusCompleteError, old, 0);
 	automatic_tx = 1;
 	assert(usb_tx((uint8_t *)"OKAY", 4) == 4);
 	arm(); assert_received("oem screenshot");
+}
+static void live_watch(void)
+{
+	assert_received("getvar:product");
+	assert(!last_stage);
+	running_live = &controller;
+	arm();
+	assert(stages[WATCH_USB_EVENT] && last_stage == WATCH_USB_RX);
+	assert_received("getvar:screen");
+	assert(last_stage == WATCH_USB_COMMAND && last_detail == 0x76746567);
+	arm();
+	assert_received("x");
+	assert(last_stage == WATCH_USB_COMMAND && last_detail == 'x');
 }
 static void blocking_download(void)
 {
@@ -248,7 +272,7 @@ int main(int argc, char **argv)
 		{"long_idle",long_idle}, {"silent_queue_loss",silent_queue_loss}, {"cable_loss",cable_loss},
 		{"replug",replug}, {"busy_on_reconnect",busy_on_reconnect}, {"cancelled",cancelled},
 		{"cancel_race",cancel_race}, {"lost_cancel",lost_cancel}, {"upload_timeout",upload_timeout},
-		{"blocking_download",blocking_download}
+		{"blocking_download",blocking_download}, {"live_watch",live_watch}
 	};
 	for (unsigned i = 0; i < sizeof(cases)/sizeof(cases[0]); ++i) {
 		if (argc == 1) { puts(cases[i].name); continue; }

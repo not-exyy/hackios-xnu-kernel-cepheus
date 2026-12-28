@@ -335,6 +335,8 @@ static void adreno640_rpm_version(void) { rpm_version_reads++; }
 static unsigned firmware_checks, pas_checks;
 static bool adreno640_inspect_firmware(void) { firmware_checks++; return true; }
 static bool adreno640_probe_pas_caps(void) { pas_checks++; return true; }
+bool hakios_backlight_awake(void) { return true; }
+void hakios_backlight_wait_on(void) { }
 #define get adreno_get
 #define set adreno_set
 #include "board/board.c"

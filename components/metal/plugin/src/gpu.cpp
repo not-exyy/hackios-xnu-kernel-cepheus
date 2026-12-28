@@ -203,20 +203,40 @@ int Gpu::submit(uint32_t queue, const Bo& commands, const std::vector<std::pair<
     // the command buffer is the first of the buffers; the others follow it once each, read or written
     std::vector<MsmSubmitBo> bos;
     bos.push_back(MsmSubmitBo{kSubmitBoRead, commands.handle(), commands.gpuAddress()});
+    // BoardGPU uses handles 1..8192. Index plus one leaves zero for an unseen handle.
+    // Small lists and transports with larger handles use the same ordered list.
+    constexpr uint32_t kBoardGpuHandles = 8192;
+    std::vector<uint16_t> byHandle;
+    if (uses.size() >= 32 && uses.size() < UINT16_MAX) {
+        byHandle.resize(kBoardGpuHandles + 1);
+        if (commands.handle() <= kBoardGpuHandles) {
+            byHandle[commands.handle()] = 1;
+        }
+    }
     for (const BoUse& u : uses) {
         if (u.bo == &commands) {
             continue;
         }
-        bool seen = false;
-        for (MsmSubmitBo& b : bos) {
-            if (b.handle == u.bo->handle()) {
-                b.flags |= u.write ? kSubmitBoWrite : kSubmitBoRead;
-                seen = true;
+        const uint32_t handle = u.bo->handle();
+        const uint32_t flags = u.write ? kSubmitBoWrite : kSubmitBoRead;
+        if (handle < byHandle.size()) {
+            uint16_t& slot = byHandle[handle];
+            if (slot != 0) {
+                bos[slot - 1].flags |= flags;
+                continue;
+            }
+            slot = uint16_t(bos.size() + 1);
+        } else {
+            size_t i = 0;
+            while (i < bos.size() && bos[i].handle != handle) {
+                ++i;
+            }
+            if (i < bos.size()) {
+                bos[i].flags |= flags;
+                continue;
             }
         }
-        if (!seen) {
-            bos.push_back(MsmSubmitBo{u.write ? kSubmitBoWrite : kSubmitBoRead, u.bo->handle(), u.bo->gpuAddress()});
-        }
+        bos.push_back(MsmSubmitBo{flags, handle, u.bo->gpuAddress()});
     }
     std::vector<MsmSubmitCmd> cmds(runs.size());
     for (size_t i = 0; i < runs.size(); i++) {

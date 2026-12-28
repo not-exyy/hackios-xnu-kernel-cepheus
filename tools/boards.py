@@ -98,7 +98,7 @@ SOC_SCHEMA = {
              'ee': (int, False), 'channel_map': (int, False), 'bus': (int, False)},
     'adreno': {'gpu': (int, True), 'gmu': (int, True), 'gpucc': (int, True), 'cx_misc': (int, True), 'rscc': (int, True),
                'smmu': (int, True), 'pdc': (int, True), 'qfprom': (int, True), 'tsens': (int, False)},
-    'pins': {'tlmm': (int, True)},
+    'pins': {'tlmm': (int, True), 'gpio_offsets': ([int], False)},
     'smmu': {'apps': (int, True), 'audio_stream': ([int], False), 'wifi_stream': ([int], False),
              'camera_stream': ([int], False)},
     'camera': {'camcc': (int, True), 'ife': (int, True), 'csid': (int, True), 'csiphy': (int, True),
@@ -108,7 +108,7 @@ SOC_SCHEMA = {
               'lpi': (int, True), 'lpi_slew': (int, True), 'swr_tx_pins': ([int], True), 'swr_tx_slew': ([int], True)},
     'ipc': {'aoss': (int, True), 'ipcc': (int, True), 'smem': (int, True), 'smem_size': (int, True),
             'smem_lock': (int, True)},
-    'rpmh': {'cmd_db': (int, True), 'cmd_db_size': (int, True), 'rsc': (int, True), 'tcs_offset': (int, True)},
+    'rpmh': {'cmd_db': (int, True), 'cmd_db_size': (int, True), 'aop_descriptor': (int, False), 'rsc': (int, True), 'tcs_offset': (int, True)},
     'scmi_perf': {'shmem': (int, True), 'mailbox': (int, True), 'doorbell': (int, True)},
     'virtio': {'mmio': (int, True), 'transports': (int, True)},
     'cpufreq': {'block': (CPUFREQ_BLOCKS, False), 'epss': (int, True), 'epss_domain_size': (int, True),
@@ -131,7 +131,7 @@ BOARD_SCHEMA = {
     'backlight': {'type': (('dcs', 'soft', 'none'), True), 'panel_mode': (('command', 'video'), False),
                   'min': (int, False), 'max': (int, False), 'restore': (int, False), 'bytes': (int, False),
                   'byte_order': (('msb-first', 'lsb-first'), False)},
-    'thermal': {'floor_mhz': ([int], False)},
+    'thermal': {'floor_mhz': ([int], False), 'observe_only': (bool, False)},
     'torch': {'flash': (int, True), 'alarm': (int, True)},
     'haptic': {'sda': (int, True), 'scl': (int, True), 'reset': (int, True), 'interrupt': (int, True),
                'f0_calibration': (int, True)},
@@ -148,8 +148,8 @@ BOARD_SCHEMA = {
                   'analog_enable': (int, False)},
     'bluetooth': {'serial_engine': (int, True), 'wrapper': (int, True), 'clocks': ([int], True),
                   'clock_source': (int, True), 'vote_register': (int, True), 'votes': ([int], True),
-                  'uart_pins': ([int], True), 'uart_function': (int, True), 'enable_ppid': (int, True),
-                  'sw_ctrl': (int, True), 'supplies': ([str], True), 'supply_mv': ([int], True), 'rf_clock': (str, True),
+                  'uart_pins': ([int], True), 'uart_function': (int, True), 'enable_ppid': (int, False), 'wcn3990': (bool, False),
+                  'sw_ctrl': (int, False), 'supplies': ([str], True), 'supply_mv': ([int], True), 'rf_clock': (str, False),
                   'firmware': (str, False), 'rampatch': (str, False), 'nvm': (str, False)},
     'bt_wcn6750': {'serial_engine': (int, True), 'wrapper': (int, True)},
     'speaker': {'sda': (int, True), 'scl': (int, True), 'addresses': ([int], True), 'interrupts': ([int], True),
@@ -216,7 +216,7 @@ FEATURE_BOOTARGS = {
     'touch-goodix': 'touchscreen=1',
     'touch-ft3658u': 'touchscreen=1',
     'touch-ft5x06': 'touchscreen=-1 looks; touchscreen=1',
-    'touch-ftm5-cepheus': 'touchscreen=-1 probes the chip ID, touchscreen=1 requests physical touch input',
+    'touch-ftm5-cepheus': 'touchscreen=-1 reads the chip ID',
     'speaker-aw88261': 'speaker_probe=N looks; sound=N with adsp=1',
     'haptic-aw86927': 'haptic=N',
     'imu-lsm6dso': 'sensors=1 looks; sensors=2 follows the orientation',
@@ -424,7 +424,8 @@ def status_text(name, board, soc):
     line('backlight', {'dcs': 'the panel takes MIPI DCS brightness (backlight=1 looks, backlight=2 writes)',
                        'soft': 'the picture is darkened in software',
                        'none': 'none'}.get(light.get('type'), 'no [backlight] section'))
-    line('thermal', 'its floors are set (thermal=1 looks, thermal=2 limits)' if 'thermal' in board else
+    line('thermal', 'TSENS monitoring only' if board.get('thermal', {}).get('observe_only') else
+         'its floors are set (thermal=1 looks, thermal=2 limits)' if 'thermal' in board else
          'no [thermal] section' + ('' if 'thermal' in soc and ('cpufreq' in soc or 'scmi_perf' in soc) else
                                    ': needs [thermal] and [cpufreq] or [scmi_perf] in soc.dtsi first'))
     line('rtc', "the PMIC's clock is read once at boot (rtc=0 leaves it alone)" if 'rtc' in board else
@@ -450,7 +451,7 @@ def status_text(name, board, soc):
     bt = board.get('bluetooth')
     if bt is not None:
         out.append('')
-        line('bluetooth firmware', f'{bt["rampatch"]}' + (f' and {bt["nvm"]}' if 'nvm' in bt else '') +
+        line('bluetooth firmware', 'WCN3990: ROM-selected crbtfw and crnv in fw/ (bluetooth=1)' if bt.get('wcn3990') else f'{bt["rampatch"]}' + (f' and {bt["nvm"]}' if 'nvm' in bt else '') +
              f' from the small image\'s {bt.get("firmware", "fw")}/, sent at bt=2 (bt_fw=0: not)' if 'rampatch' in bt else
              'none named: bt=2 hands the controller over on its ROM (rampatch and nvm in bluetooth { }, from the phone\'s '
              '/vendor/bt_firmware/image)')
@@ -550,6 +551,16 @@ def camera_problems(where, cameras, problems):
             problems.add(where, f'{key} = {cameras[key]!r}: the name of one of its sensors ({", ".join(names)})')
 
 
+def check_cherokee(where, bt, problems):
+    # The only verified wiring for this driver. Reject invalid or extra resources.
+    expected = dict(serial_engine=0xc8c000, wrapper=0xcc0000, clocks=[0x1e004, 0x1e008, 0x1e4d4],
+                    clock_source=0x1e4d8, vote_register=0x52014, votes=[32, 32, 2, 1, 7],
+                    uart_pins=[43, 44, 45, 46], uart_function=1, supplies=['ldoa7', 'ldoc2', 'ldoc11'],
+                    supply_mv=[1800, 1304, 3312], firmware='fw', wcn3990=True)
+    if bt != expected:
+        problems.add(where, 'WCN3990 requires the cepheus SE13 wiring, rails and ROM-selected firmware')
+
+
 def bluetooth_problems(where, bt, problems):
     for key in ('serial_engine', 'wrapper'):
         if not 0 < bt[key] <= 0xffffffff or bt[key] & 0xfff:
@@ -557,6 +568,13 @@ def bluetooth_problems(where, bt, problems):
     offsets = bt['clocks'] + [bt['clock_source'], bt['vote_register']]
     if len(bt['clocks']) != 3 or len(set(offsets)) != 5 or any(not 0 < n < 0x60000 or n & 3 for n in offsets) or bt['clock_source'] > 0x5ffec:
         problems.add(where, 'clocks, clock_source and vote_register are distinct aligned GCC offsets below 0x60000')
+    # WCN3990 uses no PMIC enable pin. Bits 32 represent absent core votes.
+    if bt.get('wcn3990'):
+        check_cherokee(where, bt, problems)
+        return
+    if not all(key in bt for key in ('sw_ctrl', 'enable_ppid', 'rf_clock')):
+        problems.add(where, 'missing sw_ctrl, enable_ppid or rf_clock')
+        return
     if len(bt['votes']) != 5 or len(set(bt['votes'])) != 5 or any(not 0 <= n < 32 for n in bt['votes']):
         problems.add(where, 'votes are five distinct bit numbers, 0 to 31')
     pins = bt['uart_pins'] + [bt['sw_ctrl']]
@@ -589,6 +607,12 @@ def load_soc(path, problems):
         problems.add(shown(path), str(error))
         return None
     check_file(path, data, SOC_SCHEMA, problems)
+    offsets = data.get('pins', {}).get('gpio_offsets')
+    if offsets is not None:
+        if len(offsets) != 256 or any(v & 0xfff or not 0 <= v < 0x1000000 for v in offsets):
+            problems.add(shown(path), 'gpio_offsets must contain 256 page-aligned offsets below 16 MiB')
+        elif len(set(offsets) - {0}) != sum(v != 0 for v in offsets):
+            problems.add(shown(path), 'duplicate TLMM offsets')
     lpass = data.get('lpass')
     if isinstance(lpass, dict) and isinstance(lpass.get('swr_tx_pins'), list) and isinstance(lpass.get('swr_tx_slew'), list):
         pins, slew = lpass['swr_tx_pins'], lpass['swr_tx_slew']
@@ -721,6 +745,11 @@ def load(problems=None):
         bt = data.get('bluetooth')
         if bt is not None:
             bluetooth_problems(f'{rel} [bluetooth]', bt, problems)
+            if bt.get('wcn3990'):
+                pins = soc.get('pins', {})
+                if (name != 'cepheus' or data['soc'] != 'sm8150' or pins.get('tlmm') != 0x3000000 or
+                        pins.get('gpio_offsets', [])[43:47] != [0x52b000, 0x52c000, 0x52d000, 0x52e000]):
+                    problems.add(rel, 'WCN3990 needs the cepheus SM8150 EAST tile')
         touch = data.get('touch')
         if touch is not None:
             wires = list(touch['bus_pins']) + [touch['interrupt'], touch['reset']] + list(touch.get('vendor_pins', [])) + \
@@ -906,7 +935,12 @@ def load(problems=None):
                                                  f'(soc.dtsi [cpufreq] domain_cores)')
             if 'thermal' not in soc:
                 problems.add(rel, '[thermal] needs [thermal] in soc.dtsi')
-            if 'cpufreq' not in soc and 'scmi_perf' not in soc:
+            if thermal.get('observe_only'):
+                if 'cpufreq' in soc or 'scmi_perf' in soc or 'floor_mhz' in thermal:
+                    problems.add(rel, '[thermal] observe_only is for boards without CPU control or floors')
+                if not soc.get('thermal', {}).get('tsens'):
+                    problems.add(rel, '[thermal] observe_only needs TSENS addresses in soc.dtsi')
+            elif 'cpufreq' not in soc and 'scmi_perf' not in soc:
                 problems.add(rel, '[thermal] needs [cpufreq] or [scmi_perf] in soc.dtsi')
             if len(soc.get('thermal', {}).get('tsens', [])) > TSENS_MAX:
                 problems.add(rel, f'soc.dtsi: at most {TSENS_MAX} TSENS controllers')
@@ -1038,7 +1072,11 @@ def table_text(socs, boards):
                     '\t\t},']
         pins = soc.get('pins')
         if pins:
-            out.append(f'\t\t.pins = {{ .tlmm = {pins["tlmm"]:#010x} }},')
+            if 'gpio_offsets' in pins:
+                offsets = ', '.join(f'{v:#x}' for v in pins['gpio_offsets'])
+                out.append(f'\t\t.pins = {{ .tlmm = {pins["tlmm"]:#010x}, .size = {max(pins["gpio_offsets"]) + 0x1000:#x}, .offsets = (const uint32_t[]){{ {offsets} }} }},')
+            else:
+                out.append(f'\t\t.pins = {{ .tlmm = {pins["tlmm"]:#010x} }},')
         camera = soc.get('camera')
         if camera:
             out += ['\t\t.camera = {',
@@ -1069,7 +1107,9 @@ def table_text(socs, boards):
                        f'.smem_size = {ipc["smem_size"]:#x}, .smem_lock = {ipc["smem_lock"]:#010x} }},')
         rpmh = soc.get('rpmh')
         if rpmh:
+            descriptor = f'.aop_descriptor = {rpmh["aop_descriptor"]:#010x}, ' if "aop_descriptor" in rpmh else ""
             out.append(f'\t\t.rpmh = {{ .cmd_db = {rpmh["cmd_db"]:#010x}, .cmd_db_size = {rpmh["cmd_db_size"]:#x}, '
+                       f'{descriptor}'
                        f'.rsc = {rpmh["rsc"]:#010x}, .tcs_offset = {rpmh["tcs_offset"]:#x} }},')
         keys = board.get('buttons')
         if keys:
@@ -1101,12 +1141,17 @@ def table_text(socs, boards):
         bt = board.get('bluetooth')
         if bt:
             out.append('\t\t.bluetooth = {')
-            for key in ('serial_engine', 'wrapper', 'clock_source', 'vote_register', 'uart_function', 'enable_ppid', 'sw_ctrl'):
+            for key in ('serial_engine', 'wrapper', 'clock_source', 'vote_register', 'uart_function'):
                 out.append(f'\t\t\t.{key} = {bt[key]:#x},')
+            if bt.get('wcn3990'):
+                out.append('\t\t\t.wcn3990 = true, .sw_ctrl = -1, .enable_gpio = -1,')
+            else:
+                out.append(f'\t\t\t.sw_ctrl = {bt["sw_ctrl"]}, .enable_ppid = {bt["enable_ppid"]:#x}, .enable_gpio = -1,')
             for key in ('clocks', 'votes', 'uart_pins', 'supply_mv'):
                 out.append(f'\t\t\t.{key} = {{ {", ".join(str(n) for n in bt[key])} }},')
             out.append(f'\t\t\t.supply_count = {len(bt["supplies"])}, .supplies = {{ {", ".join(c_string(n) for n in bt["supplies"])} }},')
-            out.append(f'\t\t\t.rf_clock = {c_string(bt["rf_clock"])},')
+            if 'rf_clock' in bt:
+                out.append(f'\t\t\t.rf_clock = {c_string(bt["rf_clock"])},')
             files = ', '.join(f'.{key} = {c_string(bt[key])}' for key in ('firmware', 'rampatch', 'nvm') if key in bt)
             out.append((f'\t\t\t{files},\n' if files else '') + '\t\t},')
         wcn = board.get('bt_wcn6750')

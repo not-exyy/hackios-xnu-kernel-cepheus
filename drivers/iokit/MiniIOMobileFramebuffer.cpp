@@ -43,6 +43,10 @@ extern struct vc_info vinfo;            /* the boot framebuffer, as the text con
 
 #include "MiniIOSurface.h"
 
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
+
 extern "C" void hakios_tl(const char * format, ...) __printflike(1, 2);
 /* hakios: once user space owns the console the kernel's IOLog reaches no log we can read: say it in the loader's */
 #define IOLog(...) hakios_tl(__VA_ARGS__)
@@ -175,6 +179,7 @@ static TUNABLE(uint32_t, gOnTheBeat, "fb_beat", 0);
  * frames took over 16.7 ms, the copy's memory traffic beside the GPU's. Off by default.
  */
 static TUNABLE(uint32_t, gDoubleBuffer, "fb_double", 0);
+static TUNABLE(uint32_t, gCepheusWarmth, "fb_warmth", 0);
 /*
  * Boot-arg fb_threads=N (1 to 8): so many processors scale a frame onto the panel together (see
  * drawRows()). Three by default: a frame is in the panel's memory 3 ms after its turn instead of 9
@@ -236,6 +241,10 @@ swapQueue(void)
  * touch takes to show (tools/latency.py; the touch's own lines: bsd/dev/board/input.c).
  */
 static TUNABLE(uint32_t, gTouchLat, "touch_lat", 0);
+static TUNABLE(uint32_t, gCuePhysical, "a640_physical", 0);
+static TUNABLE(uint32_t, gCueBench, "a640_bench", 0);
+static TUNABLE(uint32_t, gCueTrace, "ftm5_trace", 0);
+extern "C" uint64_t hakios_bench_cue, hakios_bench_fifo_after;
 /* boot-arg fb_fps (1, the default): a line a second while something moves, the frames shown in it ("fps:") */
 static TUNABLE(uint32_t, gFps, "fb_fps", 1);
 /*
@@ -332,8 +341,10 @@ extern "C" bool hakios_display_scan_start(void);
 extern "C" bool hakios_display_scan(uint32_t * frame, uint32_t * line);
 extern "C" bool hakios_display_scan_video(void);
 extern "C" bool hakios_display_te_start(void);
+extern "C" bool hakios_cepheus_scan_active(void);
+extern "C" bool hakios_cepheus_scan_phase(uint64_t *edge);
 extern "C" bool hakios_display_te(uint64_t *edge, uint64_t *period);
-static TUNABLE(uint32_t, gScan, "fb_scan", 1);
+static TUNABLE(uint32_t, gScan, "fb_scan", 1);  /* 2: Cepheus command-mode stripes */
 /* Phase from the physical panel even when the DPU's line counter cannot be read. */
 static TUNABLE(uint32_t, gPanelTE, "fb_te", 0);
 static TUNABLE(uint32_t, gPanelFrameInfo, "fb_te_info", 0);
@@ -342,6 +353,7 @@ static TUNABLE(uint32_t, gScanLeadUs, "fb_scan_lead", 2000);
 
 struct panel_scan {
 	bool            ok;
+	bool            cepheus;
 	uint32_t        lines;          /* lines a readout */
 	uint64_t        line_ticks;     /* absolute time a line */
 	uint64_t        period;         /* absolute time from one readout to the next */
@@ -397,6 +409,34 @@ scanNextStart(uint64_t after)
 }
 
 /*
+ * Measured on the EA8076 firmware setup: the command transfer starts
+ * at GPIO8 TE and advances one line every 5.9 us. Use separate, wider
+ * bounds for the old and new transfers, allowing time for DPU prefetch.
+ */
+static uint64_t
+cepheusScanLineTime(uint32_t line, bool previous)
+{
+	uint64_t ticks;
+	nanoseconds_to_absolutetime((uint64_t) line * (previous ? 6020 : 5780), &ticks);
+	return ticks;
+}
+
+static void
+cepheusScanWaitUntil(uint64_t deadline)
+{
+	uint64_t now = mach_absolute_time();
+	const uint64_t early = usToAbs(250);
+	if (deadline > now + usToAbs(650) &&
+	    assert_wait_deadline_with_leeway((event_t)&deadline, THREAD_UNINT,
+	    TIMEOUT_URGENCY_SYS_CRITICAL, deadline - early, 0) == THREAD_WAITING) {
+		thread_block(THREAD_CONTINUE_NULL);
+	}
+	if (deadline > mach_absolute_time()) {
+		clock_delay_until(deadline);
+	}
+}
+
+/*
  * Before rows [y0, y1) are written for the readout that begins at `target`: wait until the readout
  * before it has read them. Says false if it is too late for them to be in time (the readout of
  * them in `target` begun or about to): written then, the frame is torn there.
@@ -408,6 +448,12 @@ scanWaitRows(int32_t y0, int32_t y1, uint64_t target)
 
 	if (target == 0 || y1 <= y0) {
 		return true;
+	}
+	if (gPanel.cepheus) {
+		/* Even a late worker must not overwrite unfinished rows of the old transfer. */
+		open = target - gPanel.period + cepheusScanLineTime((uint32_t)y1, true) + usToAbs(420);
+		cepheusScanWaitUntil(open);
+		return mach_absolute_time() + usToAbs(650) < target + cepheusScanLineTime((uint32_t)y0, false);
 	}
 	open = target - gPanel.period + (uint64_t) y1 * gPanel.line_ticks + margin;
 	if (now < open && open - now < gPanel.period) {
@@ -421,6 +467,10 @@ scanWaitRows(int32_t y0, int32_t y1, uint64_t target)
 static inline bool
 scanInTime(int32_t y0, uint64_t target)
 {
+	if (target != 0 && gPanel.cepheus) {
+		__asm__ volatile("dsb oshst" ::: "memory");
+		return mach_absolute_time() + usToAbs(520) < target + cepheusScanLineTime((uint32_t)y0, false);
+	}
 	return target == 0 || mach_absolute_time() <= target + (uint64_t) y0 * gPanel.line_ticks;
 }
 
@@ -455,6 +505,39 @@ dimPixel(uint32_t pixel, uint32_t dim)
 
 	return rb | ga;
 }
+
+/*
+ * Adapted 2026-12-24 from hxfuxyy/iPadOS-nabu d625f98,
+ * drivers/board/dpu_pcc.h (APSL-2.0). Use only the Q15 transfer curve.
+ * The Pad 5 DSPP register writes and flush sequence do not apply here.
+ */
+struct CepheusTint {
+	uint32_t green, blue;
+
+	void configure(uint32_t warmth)
+	{
+		const uint32_t one = 1u << 15;
+		const uint32_t level = warmth > 1000 ? 1000 : warmth;
+		green = one - (one * 22u * level + 50000u) / 100000u;
+		blue = one - (one * 52u * level + 50000u) / 100000u;
+	}
+
+	bool enabled() const
+	{
+		return blue < (1u << 15);
+	}
+
+	/* Little-endian BGRA. Only the copy presented to GOP is changed. */
+	void copy(volatile uint32_t *out, const uint32_t *in, size_t count) const
+	{
+		for (size_t i = 0; i < count; i++) {
+			const uint32_t pixel = in[i];
+			const uint32_t g = (((pixel >> 8) & 255u) * green + 16384u) >> 15;
+			const uint32_t b = ((pixel & 255u) * blue + 16384u) >> 15;
+			out[i] = (pixel & 0xffff0000u) | (g << 8) | b;
+		}
+	}
+};
 
 /* Rows from the copy in memory to the panel: as they are, or darkened (aligned 32-bit stores only). */
 static void
@@ -499,6 +582,7 @@ class IOMobileFramebuffer : public IOService
 public:
 	IOLock *        fLock;
 	uint8_t *       fBase;                  /* the boot framebuffer: the panel */
+	CepheusTint     fTint;                  /* immutable once worker threads start */
 	uint8_t *       fBackBuffer;            /* RAM backbuffer for tear-free double buffering */
 	IOBufferMemoryDescriptor * fBackBufferDescriptor;
 	uint32_t        fPanelDim;              /* scale used for the last complete copy */
@@ -635,6 +719,8 @@ public:
 	void present(const uint8_t * swap, IOMobileFramebufferUserClient * client);
 	uint64_t show(const uint8_t * swap, MiniIOSurface ** surfaces);
 	void presenter(void);
+	void drawThermalCue(bool idle);
+	unsigned fCueKey, fCueState;
 	static void presenterMain(void * self, wait_result_t result);
 	void reportFrameTimes(void);
 	void drawLayer(MiniIOSurface * s, const int32_t * src, const int32_t * dst);
@@ -662,6 +748,8 @@ public:
 	volatile uint32_t fScanLate;            /* bands of the frame written too late for their readout */
 	uint32_t        fScanCleanFrames, fStatScanLate, fStatScanFrames;
 	void scanCalibrate(void);
+	uint64_t cepheusScanTarget(void);
+	void copyCepheusShare(unsigned share, unsigned threads, uint64_t target, uint32_t dim);
 	void record(MiniIOSurface * s);
 	void flipStart(void);
 	unsigned flipBack(void);
@@ -920,6 +1008,7 @@ IOMobileFramebuffer::start(IOService * provider)
 		thread_set_thread_name(thread, "frames to the panel: a helper");
 		thread_deallocate(thread);
 	}
+	fCueKey = fCueState = 0;
 	fBase = (uint8_t *) vinfo.v_baseaddr;
 	fPanelWidth = vinfo.v_width;
 	fPanelHeight = vinfo.v_height;
@@ -976,13 +1065,21 @@ IOMobileFramebuffer::start(IOService * provider)
 	}
 	/* (the frame: rows of 4 bytes a pixel, padded to 64 bytes as IOSurface pads them, and a little to spare) */
 	fScanLead = usToAbs(gScanLeadUs >= 1000 && gScanLeadUs <= 8000 ? gScanLeadUs : 2000);
-	if (gScan) {
+	if (gScan == 2 && gPanelTE && fPanelWidth == 1080 && fPanelHeight == 2340 &&
+	    fRowBytes == 4320 && vinfo.v_physaddr == 0x9c000000 && hakios_cepheus_scan_active()) {
+		gPanel.cepheus = true;
+		IOLog("fb-scan: Cepheus command-mode stripes enabled\n");
+	} else if (gScan) {
 		scanCalibrate();
 	}
 	if (gPanelTE && hakios_board_has(HAKIOS_HAS_GPU_A640)) {
 		IOLog("fb-te: phase source %s\n", hakios_display_te_start() ? "GPIO8" : "unavailable");
 	}
-	if (gDoubleBuffer || hakios_backlight_soft()) {
+	/* Require a validated Mi 9 command-mode path, with no direct page flips.
+	 * A persistent, untinted source keeps repeated partial updates stable. */
+	const bool tint = gPanel.cepheus && fFlipCount == 0 && !hakios_backlight_soft() &&
+	    gCepheusWarmth > 0 && gCepheusWarmth <= 1000;
+	if (gDoubleBuffer || hakios_backlight_soft() || tint) {
 		vm_size_t backBufferSize = (vm_size_t) fPanelHeight * fRowBytes;
 		IOBufferMemoryDescriptor * memory = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
 		    kIODirectionInOut, backBufferSize, 64);
@@ -1000,6 +1097,11 @@ IOMobileFramebuffer::start(IOService * provider)
 	} else {
 		fBackBuffer = NULL;
 		fBackBufferDescriptor = NULL;
+	}
+	fTint.configure(tint && fBackBuffer != NULL ? gCepheusWarmth : 0);
+	if (gCepheusWarmth) {
+		IOLog("fb-scan: Cepheus software warmth %u (requested %u)\n",
+		    fTint.enabled() ? gCepheusWarmth : 0, gCepheusWarmth);
 	}
 	if (fBackBuffer != NULL && hakios_backlight_soft()) {
 		fLightCall = thread_call_allocate(&IOMobileFramebuffer::lightCall, this);
@@ -1549,15 +1651,194 @@ IOMobileFramebuffer::defaultSurface(void)
 }
 
 /*
- * Two pixels mixed: `w` of 256 of the second. Two of the four channels at a time, in one word.
+ * Two pixels mixed: `w` of 256 of the second. Each channel gets a 16-bit lane,
+ * since its weighted sum is at most 255 * 256. Keep the high byte of each lane.
  */
 static inline uint32_t
 blend(uint32_t a, uint32_t b, uint32_t w)
 {
-	uint32_t rb = ((a & 0xff00ff) * (256 - w) + (b & 0xff00ff) * w) >> 8 & 0xff00ff;
-	uint32_t ga = ((a >> 8 & 0xff00ff) * (256 - w) + (b >> 8 & 0xff00ff) * w) & 0xff00ff00;
+	const uint64_t lanes = 0x00ff00ff00ff00ffull;
+	uint64_t ap = (a | (uint64_t) a << 24) & lanes;
+	uint64_t bp = (b | (uint64_t) b << 24) & lanes;
+	uint64_t weighted = ap * (256 - w) + bp * w;
 
-	return rb | ga;
+	return (uint32_t) ((weighted >> 8 & 0x00ff00ff) | (weighted >> 32 & 0xff00ff00));
+}
+
+static inline uint32_t
+filteredPixel(const uint32_t *from, uint32_t column, uint16_t weight)
+{
+	uint32_t a = from[column];
+	return weight == 0 || a == from[column + 1] ? a : blend(a, from[column + 1], weight);
+}
+
+/* Write one naturally aligned pair to the firmware framebuffer. */
+static void
+filteredRowPairs(uint32_t *out, const uint32_t *from, const uint32_t *column,
+    const uint16_t *weights, uint32_t count)
+{
+	uint32_t i = 0;
+	uint8_t *aligned = (uint8_t *) __builtin_assume_aligned(out, sizeof(uint64_t));
+	for (; i + 1 < count; i += 2) {
+		uint64_t lo = filteredPixel(from, column[i], weights[i]);
+		uint64_t hi = filteredPixel(from, column[i + 1], weights[i + 1]);
+		uint64_t pixels = lo | (hi << 32);
+
+		__builtin_memcpy(aligned + (size_t) i * sizeof(uint32_t), &pixels, sizeof(pixels));
+	}
+	if (i < count) {
+		out[i] = filteredPixel(from, column[i], weights[i]);
+	}
+}
+
+/*
+ * 828 to 1080 is 23 source pixels per 30 output pixels. Bilinear weights
+ * repeat at that boundary. Keep each channel in its own 16-bit lane
+ * through both stages, truncating between them exactly as blend() does.
+ * Unsigned (a << 8) + (b - a) * w is a * (256 - w) + b * w modulo
+ * 2^64. Each weighted lane fits in 16 bits before truncation.
+ */
+static inline uint64_t
+mixedLanes(const uint32_t *upper, const uint32_t *lower, unsigned i, uint32_t w)
+{
+	const uint64_t lanes = 0x00ff00ff00ff00ffull;
+	uint64_t a = upper[i], b = lower[i];
+	a = (a | a << 24) & lanes;
+	b = (b | b << 24) & lanes;
+	return (((a << 8) + (b - a) * w) >> 8) & lanes;
+}
+
+static inline uint64_t
+sample23(const uint32_t *upper, const uint32_t *lower, unsigned base, unsigned x, uint32_t w)
+{
+	/* Bias the local index by one so that the first tap stays unsigned.
+	 * Clamp the two edges of the entire row, never those of a block. */
+	const unsigned at = ((2 * x + 1) * 23 + 30) * 128 / 30;
+	const unsigned right = base + (at >> 8);
+	const uint64_t a = mixedLanes(upper, lower, right ? right - 1 : 0, w);
+	const uint64_t b = mixedLanes(upper, lower, right < 828 ? right : 827, w);
+	const unsigned wx = at & 255;
+	const uint64_t v = (a << 8) + (b - a) * wx;
+	return (v >> 8 & 0x00ff00ffu) | (v >> 32 & 0xff00ff00u);
+}
+
+/* The 25 taps include the neighbouring block's pixel on either side. */
+static inline bool
+uniform23(const uint32_t *upper, const uint32_t *lower)
+{
+	uint32_t pixel = upper[0];
+	if (upper[1] != pixel || lower[1] != pixel) {
+		return false;
+	}
+	uint32_t diff = 0;
+#pragma clang loop unroll(full)
+	for (unsigned i = 0; i < 25; ++i) {
+		diff |= (upper[i] ^ pixel) | (lower[i] ^ pixel);
+	}
+	return diff == 0;
+}
+
+#if defined(__ARM_NEON)
+/* Blend two BGRA pixels. Both weights are nonzero and sum to 256.
+ * Truncation after each axis is part of the output format. */
+static inline uint8x8_t
+blendPair828(uint8x8_t a, uint8x8_t b, uint8x8_t w)
+{
+	const uint8x8_t inv = vsub_u8(vdup_n_u8(0), w);
+	return vshrn_n_u16(vmlal_u8(vmull_u8(a, inv), b, w), 8);
+}
+
+/* Taps start one pixel before the block. The two left taps for a pair
+ * are either identical or adjacent. The right taps are one lane later. */
+template<unsigned x>
+static inline uint64_t
+horizontalPair828(const uint32x4_t *mixed)
+{
+	constexpr unsigned a = ((2 * x + 1) * 23 + 30) * 128 / 30;
+	constexpr unsigned b = ((2 * x + 3) * 23 + 30) * 128 / 30;
+	constexpr unsigned i = a >> 8, j = (b >> 8) - i;
+	static_assert(x < 30 && j <= 1 && (a & 255) && (b & 255), "invalid 23:30 pair");
+	const uint32x4_t taps = vextq_u32(mixed[i / 4], mixed[i / 4 + 1], i % 4);
+	const uint32x2_t left = __builtin_shufflevector(taps, taps, 0, j);
+	const uint32x2_t right = __builtin_shufflevector(taps, taps, 1, 1 + j);
+	const uint32x2_t weights = { (a & 255) * 0x01010101u, (b & 255) * 0x01010101u };
+	return vget_lane_u64(vreinterpret_u64_u8(blendPair828(vreinterpret_u8_u32(left),
+	    vreinterpret_u8_u32(right), vreinterpret_u8_u32(weights))), 0);
+}
+
+/* Exactly 25 source pixels. The last vector broadcasts tap 24 so
+ * even the final load stays within the scalar filter's footprint. */
+static inline void
+interiorBlock828(volatile uint64_t *out, const uint32_t *upper, const uint32_t *lower, uint32_t w)
+{
+	uint32x4_t mixed[7];
+	const uint8x8_t weight = vdup_n_u8((uint8_t) w);
+#pragma clang loop unroll(full)
+	for (unsigned i = 0; i < 7; ++i) {
+		const uint32x4_t top = i == 6 ? vdupq_n_u32(upper[24]) : vld1q_u32(upper + i * 4);
+		if (!w) {
+			mixed[i] = top;
+			continue;
+		}
+		const uint32x4_t bottom = i == 6 ? vdupq_n_u32(lower[24]) : vld1q_u32(lower + i * 4);
+		const uint8x16_t a = vreinterpretq_u8_u32(top), b = vreinterpretq_u8_u32(bottom);
+		mixed[i] = vreinterpretq_u32_u8(vcombine_u8(
+		    blendPair828(vget_low_u8(a), vget_low_u8(b), weight),
+		    blendPair828(vget_high_u8(a), vget_high_u8(b), weight)));
+	}
+
+	/* Keep the firmware framebuffer stores naturally aligned and 64 bits wide. */
+	out[0] = horizontalPair828<0>(mixed);
+	out[1] = horizontalPair828<2>(mixed);
+	out[2] = horizontalPair828<4>(mixed);
+	out[3] = horizontalPair828<6>(mixed);
+	out[4] = horizontalPair828<8>(mixed);
+	out[5] = horizontalPair828<10>(mixed);
+	out[6] = horizontalPair828<12>(mixed);
+	out[7] = horizontalPair828<14>(mixed);
+	out[8] = horizontalPair828<16>(mixed);
+	out[9] = horizontalPair828<18>(mixed);
+	out[10] = horizontalPair828<20>(mixed);
+	out[11] = horizontalPair828<22>(mixed);
+	out[12] = horizontalPair828<24>(mixed);
+	out[13] = horizontalPair828<26>(mixed);
+	out[14] = horizontalPair828<28>(mixed);
+}
+#endif
+
+static void
+filteredRow828(uint32_t * __restrict out, const uint32_t *upper, const uint32_t *lower, uint32_t w)
+{
+	typedef uint64_t PixelPair __attribute__((may_alias));
+	volatile PixelPair *aligned = (volatile PixelPair *) out;
+
+	for (unsigned block = 0; block < 36; block++) {
+		const unsigned base = block * 23;
+		if (block && block < 35 && uniform23(upper + base - 1, lower + base - 1)) {
+			const uint64_t pixel = upper[base];
+			const uint64_t solid = pixel | (pixel << 32);
+
+#pragma clang loop unroll(full)
+			for (unsigned x = 0; x < 30; x += 2) {
+				aligned[block * 15 + x / 2] = solid;
+			}
+			continue;
+		}
+#if defined(__ARM_NEON)
+		if (block && block < 35) {
+			interiorBlock828(aligned + block * 15, upper + base - 1, lower + base - 1, w);
+			continue;
+		}
+#endif
+#pragma clang loop unroll(full)
+		for (unsigned x = 0; x < 30; x += 2) {
+			uint64_t lo = sample23(upper, lower, base, x, w);
+			uint64_t hi = sample23(upper, lower, base, x + 1, w);
+			uint64_t pair = lo | (hi << 32);
+
+			aligned[block * 15 + x / 2] = pair;
+		}
+	}
 }
 
 /* A premultiplied pixel `s` over `d` (fb_yuv). */
@@ -1616,6 +1897,9 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 	int32_t px0 = job->px0, py0 = job->py0, py1 = job->py1, cx0 = job->cx0, cx1 = job->cx1;
 	bool filter = job->filter;
 	bool timely = scanWaitRows(y0 > 0 ? y0 : 0, y1, job->target);
+	bool pairs = filter && !job->over && !fDiff && fBackBuffer == NULL &&
+	    ((uintptr_t) fBase | fRowBytes | ((uint32_t) cx0 * sizeof(uint32_t))) % sizeof(uint64_t) == 0 &&
+	    gPanelTE && hakios_board_has(HAKIOS_HAS_GPU_A640);
 
 	for (int32_t y = y0; y < y1; y++) {
 		const uint32_t * from;
@@ -1649,6 +1933,12 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 			uint32_t row = (uint32_t) (at >> 8), weight = (uint32_t) (at & 255);
 			const uint32_t * upper = (const uint32_t *) (pixels + (size_t) (sy + row) * stride) + sx;
 
+			if (pairs && sw == 828 && px0 == 0 && job->px1 == 1080 && cx0 == 0 && cx1 == 1080) {
+				const uint32_t *lower = weight && row + 1 < (uint32_t) sh ?
+				    (const uint32_t *) ((const uint8_t *) upper + stride) : upper;
+				filteredRow828(to, upper, lower, weight);
+				continue;
+			}
 			if (weight == 0 || row + 1 >= (uint32_t) sh) {
 				from = upper;
 			} else {
@@ -1685,10 +1975,14 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 			const uint32_t * __restrict column = fColumn + cx0;
 			const uint16_t * __restrict weights = fColumnWeight + cx0;
 			uint32_t * __restrict out = to + cx0;
+			uint32_t count = (uint32_t) (cx1 - cx0);
 
-			for (uint32_t i = 0, n = (uint32_t) (cx1 - cx0); i < n; i++) {
-				uint32_t c = column[i], w = weights[i], a = from[c];
-				uint32_t value = w == 0 || a == from[c + 1] ? a : blend(a, from[c + 1], w);
+			if (pairs) {
+				filteredRowPairs(out, from, column, weights, count);
+				continue;
+			}
+			for (uint32_t i = 0; i < count; i++) {
+				uint32_t value = filteredPixel(from, column[i], weights[i]);
 
 				out[i] = job->over ? over(value, out[i]) : value;
 				if (panel != NULL) {
@@ -1708,7 +2002,7 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 			}
 		}
 	}
-	if (!timely || !scanInTime(y0 > 0 ? y0 : 0, job->target)) {
+	if (!scanInTime(y0 > 0 ? y0 : 0, job->target) || !timely) {
 		__atomic_fetch_add(&fScanLate, 1, __ATOMIC_RELAXED);
 	}
 }
@@ -1731,8 +2025,9 @@ IOMobileFramebuffer::drawShare(const RowJob * job, unsigned share, uint32_t * bl
 		    job->cy0 + (int32_t) ((int64_t) rows * (share + 1) / fThreads), blendRow);
 		return;
 	}
-	for (int32_t y = job->cy0 + (int32_t) share * SCAN_STRIPE; y < job->cy1; y += (int32_t) fThreads * SCAN_STRIPE) {
-		drawRows(job, y, y + SCAN_STRIPE < job->cy1 ? y + SCAN_STRIPE : job->cy1, blendRow);
+	const int32_t stripe = gPanel.cepheus ? 32 : SCAN_STRIPE;
+	for (int32_t y = job->cy0 + (int32_t) share * stripe; y < job->cy1; y += (int32_t) fThreads * stripe) {
+		drawRows(job, y, y + stripe < job->cy1 ? y + stripe : job->cy1, blendRow);
 	}
 }
 
@@ -1763,7 +2058,9 @@ IOMobileFramebuffer::helperMain(void * self, wait_result_t result __unused)
 			bound = true;           /* (at the first frame: every core is up by then) */
 			bindDrawer(index + 1, "a helper");
 		}
-		if (job->pixels == NULL) {
+		if (job->pixels == NULL && gPanel.cepheus && job->target != 0) {
+			fb->copyCepheusShare(index + 1, fb->fThreads, job->target, job->dim);
+		} else if (job->pixels == NULL) {
 			int32_t y0 = (int32_t) ((int64_t) fb->fPanelHeight * (index + 1) / fb->fThreads);
 			int32_t y1 = (int32_t) ((int64_t) fb->fPanelHeight * (index + 2) / fb->fThreads);
 			if (y1 > y0 && fb->fBackBuffer != NULL && fb->fBase != NULL) {
@@ -1896,23 +2193,107 @@ IOMobileFramebuffer::redrawForLight(void)
 uint64_t
 IOMobileFramebuffer::waitForPanelTE(void)
 {
-	uint64_t edge, period;
-	if (!gPanelTE || gPanel.ok || !hakios_display_te(&edge, &period)) {
+	if (!gPanelTE || gPanel.ok || !hakios_board_has(HAKIOS_HAS_GPU_A640)) {
 		return 0;
 	}
-	const uint64_t now = mach_absolute_time();
-	uint64_t target = edge + (now - edge) / period * period;
-	/* A retained back buffer keeps the wait outside rendering and makes the
-	 * physical copy the only operation to start at the panel's pulse. */
-	if (now - target > usToAbs(1000) || (fLastTE && target < fLastTE + period / 2)) {
-		target += period;
+	const uint64_t writeWindow = usToAbs(1000);
+	uint64_t deadline = 0;
+
+	/* A timer wake is not a panel event. Recheck the latest TE phase before
+	 * committing a swap so a late wake or a new phase cannot date it on a
+	 * refresh whose write window has already closed. */
+	for (unsigned waits = 0; waits <= 2; waits++) {
+		uint64_t edge, period;
+		if (!hakios_display_te(&edge, &period)) {
+			break;
+		}
+		const uint64_t now = mach_absolute_time();
+		const uint64_t phase = edge + (now - edge) / period * period;
+		if (now - phase <= writeWindow &&
+		    (!fLastTE || (phase > fLastTE && phase - fLastTE >= period / 2))) {
+			fLastTE = phase;
+			return phase;
+		}
+		if (waits == 0) {
+			deadline = now + 2 * period;
+		}
+		const uint64_t next = phase + period;
+		if (waits == 2 || next > deadline) {
+			break;
+		}
 		if (assert_wait_deadline_with_leeway((event_t)&fLastTE, THREAD_UNINT,
-		    TIMEOUT_URGENCY_SYS_CRITICAL, target, 0) == THREAD_WAITING) {
+		    TIMEOUT_URGENCY_SYS_CRITICAL, next, 0) == THREAD_WAITING) {
 			thread_block(THREAD_CONTINUE_NULL);
 		}
 	}
-	fLastTE = target;
+
+	/* The panel can stop pulsing during display power transitions. Keep
+	 * writes paced until it relocks, without reporting guessed phases as
+	 * presentation timings to CoreAnimation. */
+	uint64_t period;
+	nanoseconds_to_absolutetime(NSEC_PER_SEC / refreshHz(), &period);
+	const uint64_t next = fLastTE + period;
+	if (fLastTE && next > mach_absolute_time() &&
+	    assert_wait_deadline_with_leeway((event_t)&fLastTE, THREAD_UNINT,
+	    TIMEOUT_URGENCY_SYS_CRITICAL, next, 0) == THREAD_WAITING) {
+		thread_block(THREAD_CONTINUE_NULL);
+	}
+	fLastTE = mach_absolute_time();
+	static unsigned reports;
+	if (gTouchLat && __atomic_fetch_add(&reports, 1, __ATOMIC_RELAXED) < 16) {
+		hakios_tl("fb-te: paced fallback at_us=%llu\n", micros(fLastTE));
+	}
+	return 0;
+}
+
+uint64_t
+IOMobileFramebuffer::cepheusScanTarget(void)
+{
+	uint64_t edge, period;
+	if (!hakios_cepheus_scan_active()) {
+		return 0;
+	}
+	if (hakios_display_te(&edge, &period) && period >= usToAbs(16400) && period <= usToAbs(16900)) {
+		gPanel.period = period;
+	} else {
+		period = gPanel.period;
+		if (period == 0 || !hakios_cepheus_scan_phase(&edge)) {
+			return 0;
+		}
+		if (gTouchLat) {
+			hakios_tl("fb-scan: recovered phase from WR_PTR edge_us=%llu\n", micros(edge));
+		}
+	}
+	const uint64_t after = mach_absolute_time() + fScanLead;
+	uint64_t target = edge + ((after - edge + period - 1) / period) * period;
+
+	/* All helpers must use the same presentation cycle, once per swap. */
+	if (fScanLastTarget && target < fScanLastTarget + period / 2) {
+		target += period;
+	}
+	fScanLastTarget = target;
 	return target;
+}
+
+void
+IOMobileFramebuffer::copyCepheusShare(unsigned share, unsigned threads, uint64_t target, uint32_t dim)
+{
+	const uint32_t stripe = 32;
+	for (uint32_t y0 = share * stripe; y0 < fPanelHeight; y0 += threads * stripe) {
+		const uint32_t y1 = y0 + stripe < fPanelHeight ? y0 + stripe : fPanelHeight;
+		const size_t offset = (size_t)y0 * fRowBytes;
+		const bool timely = scanWaitRows((int32_t)y0, (int32_t)y1, target);
+		const size_t bytes = (size_t)(y1 - y0) * fRowBytes;
+		if (fTint.enabled() && dim >= 256) {
+			fTint.copy((volatile uint32_t *)(fBase + offset),
+			    (const uint32_t *)(fBackBuffer + offset), bytes / sizeof(uint32_t));
+		} else {
+			toPanel(fBase + offset, fBackBuffer + offset, bytes, dim);
+		}
+		if (!scanInTime((int32_t)y0, target) || !timely) {
+			__atomic_fetch_add(&fScanLate, 1, __ATOMIC_RELAXED);
+		}
+	}
 }
 
 void
@@ -1923,6 +2304,11 @@ IOMobileFramebuffer::copyBackBuffer(uint64_t scanTarget)
 	}
 	const uint32_t dim = hakios_backlight_dim();
 	if (fThreads <= 1 || fHelpersStarted + 1 < fThreads) {
+		if (gPanel.cepheus && scanTarget != 0) {
+			copyCepheusShare(0, 1, scanTarget, dim);
+			fPanelDim = dim;
+			return;
+		}
 		bool timely = scanWaitRows(0, (int32_t) fPanelHeight, scanTarget);
 
 		toPanel(fBase, fBackBuffer, (size_t) fPanelHeight * fRowBytes, dim);
@@ -1945,14 +2331,17 @@ IOMobileFramebuffer::copyBackBuffer(uint64_t scanTarget)
 	IOLockWakeup(fHelperLock, &fHelperGeneration, false);
 	IOLockUnlock(fHelperLock);
 
-	/* Thread 0 takes partition 0 */
-	int32_t y0 = 0;
-	int32_t y1 = (int32_t) ((int64_t) fPanelHeight / fThreads);
-	bool timely = scanWaitRows(y0, y1, scanTarget);
+	if (gPanel.cepheus && scanTarget != 0) {
+		copyCepheusShare(0, fThreads, scanTarget, dim);
+	} else {
+		int32_t y0 = 0;
+		int32_t y1 = (int32_t) ((int64_t) fPanelHeight / fThreads);
+		bool timely = scanWaitRows(y0, y1, scanTarget);
 
-	toPanel(fBase, fBackBuffer, (size_t) (y1 - y0) * fRowBytes, dim);
-	if (!timely || !scanInTime(y0, scanTarget)) {
-		__atomic_fetch_add(&fScanLate, 1, __ATOMIC_RELAXED);
+		toPanel(fBase, fBackBuffer, (size_t) (y1 - y0) * fRowBytes, dim);
+		if (!timely || !scanInTime(y0, scanTarget)) {
+			__atomic_fetch_add(&fScanLate, 1, __ATOMIC_RELAXED);
+		}
 	}
 
 	IOLockLock(fHelperLock);
@@ -2339,6 +2728,101 @@ IOMobileFramebuffer::presenterMain(void * self, wait_result_t result __unused)
 	((IOMobileFramebuffer *) self)->presenter();
 }
 
+/* Physical-only Mi 9 test. Draw into the panel copy, never into IOSurface.
+ * Status is advisory: the GPU checks its own temperature on every step. */
+static bool
+cueEnabled(void)
+{
+	return gCuePhysical == 1 && gCueBench == 1 && gCueTrace == 512 && gTouchLat == 1;
+}
+
+static unsigned
+cueState(uint64_t sample, uint64_t now, uint64_t fifoAfter, unsigned *hot)
+{
+	const uint64_t time = sample >> 12;
+	const unsigned state = (sample >> 10) & 3;
+	const bool fresh = time && time <= now && now - time <= 500000 && (sample & 1023) <= 999;
+	*hot = fresh ? sample & 1023 : 1000;
+	if (state == 2 && fresh)
+		return 2;
+	return fresh && state == 1 && *hot < 550 && fifoAfter && now >= fifoAfter ? 1 : 0;
+}
+
+/* 5x7 glyphs: digits, Ж Д И Т А П С О, decimal point, degree and dash. */
+static const uint8_t cueFont[][7] = {
+	{14,17,19,21,25,17,14}, {4,12,4,4,4,4,14}, {14,17,1,2,4,8,31},
+	{30,1,1,14,1,1,30}, {2,6,10,18,31,2,2}, {31,16,16,30,1,1,30},
+	{14,16,16,30,17,17,14}, {31,1,2,4,8,8,8}, {14,17,17,14,17,17,14},
+	{14,17,17,15,1,1,14}, {21,21,14,4,14,21,21}, {7,9,9,9,9,31,17},
+	{17,17,19,21,25,17,17}, {31,4,4,4,4,4,4}, {14,17,17,31,17,17,17},
+	{31,17,17,17,17,17,17}, {14,17,16,16,16,17,14}, {14,17,17,17,17,17,14},
+	{0,0,0,0,0,6,6}, {6,9,6,0,0,0,0}, {0,0,0,31,0,0,0}
+};
+
+static void
+cuePaint(volatile uint32_t *base, unsigned stride, unsigned state, unsigned hot)
+{
+	/* ЖДИ / ТАП / СТОП. Last state records a drag, not a passed test. */
+	static const uint8_t label[3][4] = { {10,11,12,0}, {13,14,15,0}, {16,13,17,15} };
+	static const uint32_t colors[] = {0xffffc149, 0xff44f8a7, 0xff76cafe};
+	const uint32_t accent = colors[state];
+	const unsigned digits[] = {hot / 100, hot / 10 % 10, 18, hot % 10, 19, 16};
+	for (unsigned y = 0; y < 96; ++y) {
+		volatile uint32_t *row = base + (930 + y) * stride + 276;
+		const int dy = (int)y - 48;
+		for (unsigned x = 0; x < 528; ++x) {
+			const int dx = x < 48 ? 48 - (int)x : x > 479 ? (int)x - 479 : 0;
+			const int r2 = dx * dx + dy * dy;
+			if (r2 > 48 * 48)
+				continue;
+			uint32_t pixel = (r2 >= 44 * 44 || x < 42) ? accent : 0xff101924;
+			if (y >= 20 && y < 76 && x >= 60 && x < 252) {
+				const unsigned i = (x - 60) / 48, col = ((x - 60) / 8) % 6;
+				if ((i < 3 || state == 2) && col < 5 &&
+				    (cueFont[label[state][i]][(y - 20) / 8] & (16U >> col)))
+					pixel = accent;
+			}
+			if (y >= 27 && y < 69 && x >= 275 && x < 491) {
+				const unsigned i = (x - 275) / 36, col = ((x - 275) / 6) % 6;
+				const unsigned glyph = hot >= 1000 && i < 4 && i != 2 ? 20 : digits[i];
+				if (col < 5 && (cueFont[glyph][(y - 27) / 6] & (16U >> col)))
+					pixel = 0xfff4f8ff;
+			}
+			row[x] = pixel;
+		}
+	}
+}
+
+/* Presenter only, with fLock held and never fSwapLock. */
+void
+IOMobileFramebuffer::drawThermalCue(bool idle)
+{
+	if (!cueEnabled() || !fGraphics || !gPanel.cepheus || fFlipCount || !fBase ||
+	    fPanelWidth != 1080 || fPanelHeight != 2340 || fRowBytes != 4320 ||
+	    vinfo.v_physaddr != 0x9c000000 || ((uintptr_t)fBase & 3))
+		return;
+	const uint64_t sample = __atomic_load_n(&hakios_bench_cue, __ATOMIC_ACQUIRE);
+	const uint64_t trace = __atomic_load_n(&hakios_bench_fifo_after, __ATOMIC_ACQUIRE);
+	const uint64_t now = micros(mach_absolute_time());
+	unsigned hot;
+	const unsigned state = cueState(sample, now, micros(trace), &hot);
+	const unsigned key = 1 + (state << 10) + hot;
+	if (idle && fCueKey == key)
+		return;
+	const uint64_t target = idle ? cepheusScanTarget() : fScanTarget;
+	if (!target || !scanWaitRows(930, 1026, target)) {
+		fCueKey = 0;
+		return;
+	}
+	cuePaint((volatile uint32_t *)fBase, fRowBytes / 4, state, hot);
+	fCueKey = scanInTime(930, target) ? key : 0;
+	if (fCueState != state + 1) {
+		fCueState = state + 1;
+		hakios_tl("nabu-cue: state=%u hot=%u sample=%llu at=%llu idle=%u\n",
+		    state, hot, sample >> 12, now, (unsigned)idle);
+	}
+}
+
 void
 IOMobileFramebuffer::presenter(void)
 {
@@ -2349,7 +2833,17 @@ IOMobileFramebuffer::presenter(void)
 	for (;;) {
 		IOLockLock(fSwapLock);
 		while (fSwapsWaiting == 0) {
-			IOLockSleep(fSwapLock, fSwap, THREAD_UNINT);
+			if (!bound || !cueEnabled()) {
+				IOLockSleep(fSwapLock, fSwap, THREAD_UNINT);
+			} else if (IOLockSleepDeadline(fSwapLock, fSwap,
+			    mach_absolute_time() + usToAbs(250000), THREAD_UNINT) == THREAD_TIMED_OUT &&
+			    fSwapsWaiting == 0) {
+				IOLockUnlock(fSwapLock);
+				IOLockLock(fLock);
+				drawThermalCue(true);
+				IOLockUnlock(fLock);
+				IOLockLock(fSwapLock);
+			}
 		}
 		memcpy(swap, fSwap[fSwapFirst], SWAP_SIZE);
 		memcpy(surfaces, fSwapSurfaces[fSwapFirst], sizeof(surfaces));
@@ -2403,11 +2897,11 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		for (slot = 0; slot < SHOWN_SLOTS && fShown[slot].sid != s->sid; slot++) {
 		}
 		if (slot < SHOWN_SLOTS && fShown[slot].drawn == s->drawn && s->drawn != 0) {
-			uint64_t waited = 0;
+			/* Poll more closely without extending the stale-frame budget if the presenter is preempted. */
+			const uint64_t deadline = mach_absolute_time() + usToAbs(SWAP_NEW_MS * 1000);
 
-			while (s->drawn == fShown[slot].drawn && waited < SWAP_NEW_MS) {
-				IOSleep(1);
-				waited++;
+			while (s->drawn == fShown[slot].drawn && mach_absolute_time() < deadline) {
+				delay_for_interval(200, NSEC_PER_USEC);
 			}
 			fStatStale++;
 			if (s->drawn == fShown[slot].drawn) {
@@ -2444,11 +2938,8 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	}
 	fStatWaiting += mach_absolute_time() - began;
 	began = ready = mach_absolute_time();
-	uint64_t teTarget = fBackBuffer == NULL ? waitForPanelTE() : 0;
-	uint64_t teWrite = teTarget ? mach_absolute_time() : 0;
-	if (teTarget) {
-		began = teWrite;
-	} else if (!gPanelTE && gOnTheBeat) {
+	uint64_t teTarget = 0, teWrite = 0;
+	if (!gPanelTE && gOnTheBeat) {
 		uint64_t period, aim, next;
 
 		nanoseconds_to_absolutetime(NSEC_PER_SEC / refreshHz(), &period);
@@ -2514,9 +3005,6 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 			/* Keep the undimmed frame in scanout until the slider needs a source. */
 			lightBuffer = fBackBuffer;
 			fBackBuffer = NULL;
-			teTarget = waitForPanelTE();
-			teWrite = teTarget ? mach_absolute_time() : 0;
-			began = shown = mach_absolute_time();
 		} else if (fLightBufferStale) {
 			memcpy(fBackBuffer, fBase, (size_t) fPanelHeight * fRowBytes);
 			fLightBufferStale = false;
@@ -2586,6 +3074,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	}
 	/* more than one layer of pixels: the frame is put together in RAM first (fComposeBuffer) */
 	fComposing = false;
+	bool yuv = false;
 	if (scanned != NULL) {
 		layers = 1;
 	} else {
@@ -2601,11 +3090,13 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 				continue;
 			}
 			drawn++;
+			yuv = yuv || s->info.planeCount == 2;
 			memcpy(dst, swap + SWAP_DEST(layer), sizeof(dst));
 			whole = whole || (dst[0] <= 0 && dst[1] <= 0 && dst[2] >= (int32_t) fWidth && dst[3] >= (int32_t) fHeight) ||
 			    (dst[2] <= 0 || dst[3] <= 0);
 		}
-		if (drawn > 1 && fComposeBuffer == NULL) {
+		const bool compose = drawn > 1 || (gPanel.cepheus && gYUV && yuv);
+		if (compose && fComposeBuffer == NULL) {
 			IOBufferMemoryDescriptor * memory = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut,
 			    (vm_size_t) fPanelHeight * fRowBytes, 64);
 
@@ -2617,7 +3108,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 				    (unsigned) (((size_t) fPanelHeight * fRowBytes) >> 10));
 			}
 		}
-		if (drawn > 1 && fComposeBuffer != NULL) {
+		if (compose && fComposeBuffer != NULL) {
 			fComposing = true;
 			fBackBuffer = fComposeBuffer;
 			if (!whole) {
@@ -2625,6 +3116,31 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 				bzero(fComposeBuffer, (size_t) fPanelHeight * fRowBytes);
 			}
 		}
+	}
+	if (fBackBuffer == NULL && flipTo == FLIP_NONE && gPanelTE && !gPanel.ok) {
+		/* Direct writes use the refresh here. Frames composed off-screen
+		 * reserve their refresh only once, immediately before the copy. */
+		if (gPanel.cepheus) {
+			fScanTarget = gYUV && yuv ? 0 : cepheusScanTarget();
+			if (fScanTarget == 0) {
+				if (gTouchLat) {
+					hakios_tl("fb-scan: held previous frame, direct swap=%u\n", swapWord(swap, SWAP_ID));
+				}
+				IOLockUnlock(fLock);
+				IOLockLock(fSwapLock);
+				fSwapFirst = (fSwapFirst + 1) % SWAP_QUEUE;
+				fSwapsWaiting--;
+				fStatLost++;
+				fReportLost++;
+				IOLockWakeup(fSwapLock, &fSwapsWaiting, true);
+				IOLockUnlock(fSwapLock);
+				return 0;
+			}
+		} else {
+			teTarget = waitForPanelTE();
+		}
+		teWrite = mach_absolute_time();
+		began = shown = teWrite;
 	}
 	/* fb_yuv: the video layers first, under the rest (see gYUV) */
 	for (unsigned layer = 0; gYUV != 0 && layer < SWAP_LAYERS; layer++) {
@@ -2667,9 +3183,14 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 					if (fBackBuffer != NULL) {
 						bzero(fBackBuffer + (size_t) y * fRowBytes, (size_t) fPanelWidth * 4);
 					} else {
+						const bool paced = gPanel.cepheus && fScanTarget != 0;
+						const bool timely = !paced || scanWaitRows((int32_t)y, (int32_t)y + 1, fScanTarget);
 						volatile uint64_t *row = (volatile uint64_t *) (fBase + (size_t) y * fRowBytes);
 						for (uint32_t x = 0; x < fPanelWidth / 2; x++) {
 							row[x] = 0;
+						}
+						if (paced && (!scanInTime((int32_t)y, fScanTarget) || !timely)) {
+							fScanLate++;
 						}
 					}
 				}
@@ -2743,12 +3264,25 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		teTarget = fSoftTarget;
 		teWrite = fSoftWrite;
 	} else if (scanned == NULL) {
-		if (fBackBuffer != NULL && !teTarget) {
-			teTarget = waitForPanelTE();
-			teWrite = teTarget ? mach_absolute_time() : 0;
+		if (fBackBuffer != NULL && gPanelTE && !gPanel.ok) {
+			if (gPanel.cepheus) {
+				fScanTarget = cepheusScanTarget();
+			} else {
+				teTarget = waitForPanelTE();
+			}
+			teWrite = mach_absolute_time();
 		}
-		copyBackBuffer(fScanTarget);
+		if (!gPanel.cepheus || fBackBuffer == NULL || fScanTarget != 0) {
+			copyBackBuffer(fScanTarget);
+		} else {
+			teWrite = 0;
+			recorded = NULL;
+			if (gTouchLat) {
+				hakios_tl("fb-scan: held previous frame, composed swap=%u\n", swapWord(swap, SWAP_ID));
+			}
+		}
 	}
+	drawThermalCue(false);
 	if (fComposing) {
 		fBackBuffer = NULL;
 		fComposing = false;
@@ -2888,7 +3422,12 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		fStatDrawing = 0;
 		fStatSince = 0;
 	}
+	const uint64_t cepheusTarget = gPanel.cepheus && fScanLate == 0 ? fScanTarget : 0;
 	IOLockUnlock(fLock);
+	if (cepheusTarget != 0) {
+		cepheusScanWaitUntil(cepheusTarget);
+		teTarget = cepheusTarget;
+	}
 	return teTarget;
 }
 

@@ -1,0 +1,64 @@
+--- a/drivers/board/board.h
++++ b/drivers/board/board.h
+@@ -396,6 +396,7 @@
+ 			uint8_t upside_down;            /* 1: its pictures are turned half round from the way Darwin has that camera's */
+ 			char focus_supply[8];           /* the motor's supply, by its RPMh name, when it has to be switched on; "": none */
+ 			uint16_t focus_mv;              /* ... and its voltage */
++			uint16_t vana_gpio;             /* active-high switch downstream of the analog rail, 0 if absent */
+ 			struct darwin_camera_supply {
+ 				uint8_t kind;           /* DARWIN_SUPPLY_NONE, _LDO (one of the PMIC's), _GPIO (a pin switches it),
+ 				                         * _RAIL (an RPMh regulator voted on) */
+--- a/tools/boards.py
++++ b/tools/boards.py
+@@ -130,7 +130,7 @@
+ CAMERA_CHIPS = ('OV02B10', 'S5KHM2SD', 'OV16A1Q', 'S5K4H7', 'S5K3T1')
+ CAMERA_SENSOR = {'name': (str, True), 'chip': (CAMERA_CHIPS, True), 'cci': ([int], True), 'pins': ([int], True),
+                  'reset': (int, True), 'mclk': (int, True), 'mclk_pin': (int, True), 'csiphy': (int, True),
+-                 'vana': (SUPPLY, False), 'vdig': (SUPPLY, False), 'vio': (SUPPLY, False),
++                 'vana': (SUPPLY, False), 'vana_gpio': (int, False), 'vdig': (SUPPLY, False), 'vio': (SUPPLY, False),
+                  'focus_motor': (('dw9800',), False), 'focus_supply': (FOCUS_SUPPLY, False), 'upside_down': (bool, False)}
+ CAMERA_SENSORS_MOST = 4         # (struct darwin_board's room)
+ BOARD_SCHEMA = {
+@@ -584,6 +584,11 @@
+         if not 0 <= sensor['mclk'] < CAMERA_CLOCKS or not 0 <= sensor['csiphy'] < CAMERA_CLOCKS:
+             problems.add(at, f'mclk and csiphy are numbers of camcc\'s clocks and of the CSI receivers: 0 to {CAMERA_CLOCKS - 1}')
+         switches = [supply_of(sensor.get(key))[3] for key in ('vana', 'vdig', 'vio') if supply_of(sensor.get(key))[0] == 2]
++        if 'vana_gpio' in sensor:
++            pin = sensor['vana_gpio']
++            if not 1 <= pin <= 255 or supply_of(sensor.get('vana'))[0] != 3:
++                problems.add(at, 'vana_gpio is GPIO 1 to 255 downstream of an RPMh analog supply')
++            switches.append(pin)
+         wires = list(sensor['pins']) + [sensor['reset'], sensor['mclk_pin']] + switches
+         if any(not 0 <= pin <= 255 for pin in wires) or len(set(wires)) != len(wires):
+             problems.add(at, 'its pins (the bus\'s two, reset, mclk_pin, a supply\'s switch) are different pins of the SoC, 0 to 255')
+@@ -1290,7 +1295,8 @@
+                         f'\t\t\t\t  .mclk = {sensor["mclk"]}, .mclk_pin = {sensor["mclk_pin"]}, .csiphy = {sensor["csiphy"]}, '
+                         f'.focus_motor = {int("focus_motor" in sensor)}, .upside_down = {int(sensor.get("upside_down", False))}, '
+                         f'.focus_supply = {c_string(FOCUS_SUPPLY.fullmatch(sensor["focus_supply"])[1] if "focus_supply" in sensor else "")}, '
+-                        f'.focus_mv = {FOCUS_SUPPLY.fullmatch(sensor["focus_supply"])[2] if "focus_supply" in sensor else 0},',
++                        f'.focus_mv = {FOCUS_SUPPLY.fullmatch(sensor["focus_supply"])[2] if "focus_supply" in sensor else 0}, '
++                        f'.vana_gpio = {sensor.get("vana_gpio", 0)},',
+                         f'\t\t\t\t  {supplies} }},']
+             out += ['\t\t\t},', '\t\t},']
+         gpu = board.get('gpu')
+--- a/arch/arm64/boot/dts/cepheus/board.dts
++++ b/arch/arm64/boot/dts/cepheus/board.dts
+@@ -42,7 +42,7 @@
+ 	// The front camera, for Face ID (cam=5, /dev/hakios-camera and /dev/darwin-camera): a Samsung S5K3T1 (the vendor's module files
+ 	// com.qti.sensormodule.*_s5k3t1.bin) on CSIPHY2, CCI1 master 1 (GPIO 33/34), MCLK2 (GPIO 15) at 19.2 MHz, reset GPIO 54, as the vendor's device tree
+ 	// has it (cepheus-sm8150-camera-sensor-mtp.dtsi, qcom,cam-sensor@2) and its module file's power sequence.
+-	// Supplies: VANA the PM8150L's BOB (bobc1), VDIG the PM8150's L17 (ldoa17, 3.0 V), VIO the fixed 1.8 V regulator
++	// Supplies: VANA from PM8150L BOB (bobc1) through CAM_VANA2 (GPIO 118), VDIG from PM8150 L17 (ldoa17, 3.0 V), VIO the fixed 1.8 V regulator
+ 	// GPIO 132 switches. Its tables (fw/camera-s5k3t1.tab, RWCTAB02) are made from the phone's own vendor module
+ 	// file, which is not in this repository.
+ 	camera {
+@@ -58,7 +58,8 @@
+ 			mclk-pin = <15>;
+ 			csiphy = <2>;
+ 			vana = "rail bobc1 3008mV";
+-			vdig = "rail ldoa17 3008mV";
++			vana-gpio = <118>;
++			vdig = "rail ldoa17 3000mV";
+ 			vio = "gpio132 1800mV 135us";
+ 		};
+ 	};

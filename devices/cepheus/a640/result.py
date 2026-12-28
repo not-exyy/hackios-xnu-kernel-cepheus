@@ -276,6 +276,17 @@ def diagnostic(stage, log):
         swaps = [{'surface': int(sid), 'fence': int(fence)} for sid, fence in re.findall(r"the last swap's surface (\d+): its last GPU submission (\d+)\b", log)]
         verified_swaps = [row for row in swaps if row['surface'] in found and row['surface'] > 0 and row['fence'] in completed]
         positive = any(row['pid'] in devices and row['command_buffers'] > 0 and row['gpu_busy_ms'] > 0 and row['draws_per_buffer'] > 0 for row in metrics)
+        command = re.search(r'^cmdline: (.+)$', log, re.M)
+        if command and not any(word.split('=', 1)[0] == 'metal_fps' for word in command[1].split()):
+            # Profiling-free runs still tie the compositor's pipeline and framebuffer
+            # client to an actual GPU submission and its completed display fence.
+            frame_clients = {int(pid) for pid in re.findall(
+                r'MiniIOMobileFramebuffer: opened by backboardd\[(\d+)\], type 0', log)}
+            pipelines = {int(pid) for pid in re.findall(r'HakiosMetal\[backboardd (\d+)\]: linked ', log)}
+            submitted = {int(fence) for fence in re.findall(
+                r'tl: Q (\d+) at \d+: [1-9]\d* buffers, \d+ big, [1-9]\d* words', log)}
+            positive = bool(devices & frame_clients & pipelines) and any(
+                row['fence'] in submitted for row in verified_swaps)
         good = positive and bool(verified_swaps) and not bad
         return {'stage': stage, 'verdict': 'ca_compositor_verified' if good else 'inconclusive', 'lines': ca,
                 'metrics': metrics, 'gpu_linked_swaps': verified_swaps, 'faulted_submissions': bad,
@@ -479,7 +490,36 @@ def diagnostic(stage, log):
     return report
 
 
-def summarize(run, kit, capture=None):
+def check_transport(transport, manifest, resident=b'', bootstrap_crc=None):
+    sent = re.search(r"Sending '[^'\n]*/run\.xnup' .*OKAY", transport)
+    require('board: cepheus' in transport and sent, 'Missing cepheus or staged XNUP in transport log')
+    if manifest.get('camera_probe') != 'camera-live':
+        require(re.search(r"Sending '[^'\n]*/flashboot\.apfs' .*OKAY", transport),
+                'Missing staged flashboot.apfs in transport log')
+        return
+
+    # boot-ufs.py sends this RX2 bootstrap in 4 MiB pieces. A retry can
+    # add CRC queries to the same log while resuming a verified prefix.
+    image = manifest['files']['flashboot.apfs']
+    require(manifest['stage'] == 'native-ca' and manifest.get('storage_write') is None and
+            {'cam=5', 'cam_rear=1', 'ufs_write=0'} <= set(manifest['bootargs'].split()) and
+            image['sha256'] == '650fe26913d7f53852de723d12b232a532f51b821bc7f66408657be27ddd94b2',
+            'Unexpected RX2 camera bootstrap profile')
+    reads = list(re.finditer(r"^Uploading '[^'\n]*/resident-crc\.txt' +OKAY", transport, re.M))
+    parts = list(re.finditer(r"^Sending '[^'\n]*/piece' \((\d+) KB\) +OKAY", transport, re.M))
+    size = image['bytes']
+    block = 4 << 20
+    require(len(reads) >= 2 and parts and
+            reads[0].start() < parts[0].start() < parts[-1].end() < reads[-1].start() < sent.start() and
+            [int(p[1]) * 1024 for p in parts] == [min(block, size - i) for i in range(0, size, block)],
+            'Incomplete RX2 camera bootstrap transfer')
+    crc = re.fullmatch(rb'ramdisk crc: (\d+) bytes at (?:0x)?[0-9a-fA-F]+\r?\n'
+                       rb'ramdisk crc 0: (?:0x)?([0-9a-fA-F]{1,8})\r?\n?', resident.strip(b'\0'))
+    require(crc and int(crc[1]) == size and int(crc[2], 16) == bootstrap_crc,
+            'RX2 camera bootstrap size or CRC mismatch')
+
+
+def summarize(run, kit, capture=None, *, timed_read_only=False):
     manifest = read_json(run / 'kit-manifest.json')
     stage = manifest['stage']
     require(isinstance(stage, str) and re.fullmatch(r'[a-z0-9-]+', stage), 'Invalid stage')
@@ -490,8 +530,12 @@ def summarize(run, kit, capture=None):
         checked(kit / name, expected)
     boot_names = ('kernel.macho', 'root.apfs', 'cepheus-ufs-loader.img', 'flashboot.apfs',
                   'platform.bin', 'identity.bin', 'gpt-install.bin', 'ufs-install-proof.json', 'bootargs.txt')
+    bootstrap_crc = None
     for name in boot_names:
-        checked(kit / name, files[name])
+        if name == 'flashboot.apfs' and manifest.get('camera_probe') == 'camera-live':
+            bootstrap_crc = zlib.crc32(checked(kit / name, files[name]))
+        else:
+            checked(kit / name, files[name])
     proof = read_json(kit / 'ufs-install-proof.json')
     system_hash = manifest['system_sha256_from_ufs_install_proof']
     require(proof['partition'] == 'darwin' and proof['readback_matches'] is True and
@@ -529,7 +573,13 @@ def summarize(run, kit, capture=None):
         if capture_dir.name == 'complete':
             require(watcher_registered, 'No var_store process is saving the data volume')
     if manifest.get('continuous_session') is True:
-        require('loader_return_after=0' in words and 'gpu_lease_renew=1' in words,
+        return_options = [word for word in words if word.startswith('loader_return_after=')]
+        timers = [int(word.split('=', 1)[1]) for word in return_options]
+        input_options = sorted(word for word in words if word.startswith(('buttons=', 'touchscreen=')))
+        valid_timed = (timed_read_only and stage == 'native-ca' and write_window is None and
+                       input_options in (['buttons=0', 'touchscreen=0'], ['buttons=1', 'touchscreen=1']) and
+                       len(timers) == 1 and 20 <= timers[0] <= 420)
+        require((timers == [0] or valid_timed) and 'gpu_lease_renew=1' in words,
                 'Missing the continuous Metal boot options')
     for expected in ('gpu=0', 'metal=1' if stage in ('native-metal', 'native-metal-air', 'native-metal-texture', 'native-ca') else 'metal=0',
                      'ufs_write=1' if write_window else 'ufs_write=0', 'ufs=2', 'ufs_native=0', 'root_apfs=ufs_darwin'):
@@ -541,9 +591,8 @@ def summarize(run, kit, capture=None):
             'UFS root mount or terminal native CP UFS check missing in live log')
     loader_result = data['result.txt'].decode().splitlines()[0]
     require(loader_result.startswith('result: running '), f'Unexpected loader state: {loader_result}')
-    transport = (run / 'transport.log').read_text()
-    require('board: cepheus' in transport and all(re.search(r"Sending '[^'\n]*/" + re.escape(name) + r"' .*OKAY", transport)
-            for name in ('run.xnup', 'flashboot.apfs')), 'Missing cepheus or staged images in transport log')
+    resident = (run / 'resident-crc.txt').read_bytes() if bootstrap_crc is not None else b''
+    check_transport((run / 'transport.log').read_text(), manifest, resident, bootstrap_crc)
     gpu_fence = None
     gpu_readback = None
     gpu_smoke_pointers = None
@@ -560,6 +609,9 @@ def summarize(run, kit, capture=None):
         gpu_submissions.append(dict(zip(('fence', 'observed', 'rptr', 'wptr', 'cp_fault',
                                         'graphics_fsr', 'gmu_fsr', 'global_fault'),
                                        [int(v, 0) if v else None for v in row])))
+    preview_mounts = sorted(set(re.findall(
+        r'^CEPHEUS_RESOURCES (Ringtones|AlertTones) (?:verified=1 readonly=1 (?:leaf|union)=1 files=[1-9]\d*|already provided by System)$',
+        log, re.M)))
     return {
         'schema_version': 1, 'evidence_verified': True, 'diagnostic': diagnostic(stage, log),
         'fence': gpu_fence, 'readback': gpu_readback, 'cp_pointers': gpu_smoke_pointers,
@@ -572,9 +624,8 @@ def summarize(run, kit, capture=None):
         'gpu_power': {'renewals': sum(r[0] == '0' and r[1] == '1' and r[4] == '0' for r in renewals),
                       'failed_renewals': sum(r[0] != '0' or r[1] != '1' or r[4] != '0' for r in renewals)},
         'audio': {'speaker_route_ready': 'sound: WHAT DARWIN PLAYS GOES TO THE SPEAKERS' in log,
-                  'ringtone_previews_ready': bool(re.search(
-                      r'^CEPHEUS_RESOURCES Ringtones (?:verified=1 readonly=1 union=1 files=[1-9]\d*|already provided by System)$',
-                      log, re.M)),
+                  'preview_mounts': preview_mounts,
+                  'ringtone_previews_ready': 'Ringtones' in preview_mounts,
                   'amplifier_starts': len(re.findall(r'^cs35l41: STARTED ', log, re.M)),
                   'output_peak_pcm16': max((int(peak) for peak in re.findall(
                       r'^sound: what Darwin wrote while they were on peaked at \d+% of full scale \((\d+)\)',
@@ -593,6 +644,8 @@ def main():
     parser.add_argument('evidence', type=Path)
     parser.add_argument('--kit', type=Path, help='boot kit (default: build/cepheus-a640-STAGE)')
     parser.add_argument('--capture', help='verify this capture subdirectory of the evidence directory')
+    parser.add_argument('--timed-read-only', action='store_true',
+                        help='verify a timed read-only run staged from a continuous kit')
     args = parser.parse_args()
     if args.capture and not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]*', args.capture):
         parser.error('Expected a capture directory name')
@@ -600,7 +653,7 @@ def main():
     if not run.is_dir():
         parser.error(f'Evidence directory does not exist: {run}')
     try:
-        report = summarize(run, args.kit, args.capture)
+        report = summarize(run, args.kit, args.capture, timed_read_only=args.timed_read_only)
     except (ValueError, KeyError, OSError, TypeError, IndexError, struct.error, zlib.error) as exc:
         report = {'schema_version': 1, 'evidence_verified': False, 'error': str(exc),
                   'diagnostic': {'verdict': 'unverified'}, 'fence': None, 'readback': None}

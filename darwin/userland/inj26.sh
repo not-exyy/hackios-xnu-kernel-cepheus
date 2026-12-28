@@ -116,6 +116,21 @@ $DYN -O2 -DHAKIOS_IOS27 -dynamiclib -install_name /hakios/lib/libhakios-capture.
 $DYN -dynamiclib -install_name /hakios/lib/liblocationd-silo.dylib -lobjc -o "$O/liblocationd-silo.dylib" "$RN/../components/location/inject_locationd.c"
 # the brightness slider and Auto-Brightness to the kernel's hw.backlight (any device: components/brightness/inject_brightness.c)
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-brightness.dylib -framework CoreFoundation -lobjc -o "$O/libhakios-brightness.dylib" "$RN/../components/brightness/inject_brightness.c"
+# the device passcode kept in software, played as SpringBoard's keybag and Settings' passcode panes
+# (components/passcode/passcode.m: SBFMobileKeyBag, PABSPasscode*); exports EnablePasscodeIsLocked /
+# EnablePasscodeUnlockByFace / EnablePasscodeFaceAllowed for Face ID
+$DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-passcode.dylib -framework Foundation -lobjc \
+	-o "$O/libhakios-passcode.dylib" "$RN/../components/passcode/passcode.m"
+# Face ID in SpringBoard and Settings (components/faceid/faceid.m): asks faceunlockd for a SCAN on the lock screen and
+# for an ENROLL in Apple's Face ID pane (a stand-in BiometricKit device)
+$DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-faceid.dylib -framework Foundation -framework UIKit \
+	-framework QuartzCore -framework CoreGraphics -lobjc -o "$O/libhakios-faceid.dylib" "$RN/../components/faceid/faceid.m"
+# Face ID's engine, a root daemon: /dev/hakios-camera's front frames -> Vision face rectangles and Apple's faceprint
+# (components/faceid/faceunlockd.m; job com.ioshyper.faceunlockd, root26-darwin.sh)
+$DYN -fobjc-arc -I"$US/src" -framework Foundation -framework CoreGraphics -framework CoreVideo -framework Vision \
+	-o "$O/faceunlockd" "$RN/../components/faceid/faceunlockd.m"
+pac_strip "$O/faceunlockd"
+"$LDID" -S "$RN/../components/faceid/faceunlockd.entitlements" "$O/faceunlockd"
 # Weather's saved state written in the order it is read (WeatherCore's AppConfiguration and five pieces of
 # Weather's forecasts), so it reads back at launch with the city's sky (24B119 only: darwin/userland/inject_weather.c
 # checks every word first and leaves another build alone)

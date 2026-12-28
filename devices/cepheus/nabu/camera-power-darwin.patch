@@ -1,0 +1,237 @@
+--- a/drivers/board/camera.c
++++ b/drivers/board/camera.c
+@@ -1494,16 +1494,60 @@
+ #include "cmd_db.h"
+ 
+ static const struct cmd_db_header *cmd_db;
++static uint32_t cmd_db_bytes;
+ static vm_offset_t rsc;
++
++/* On cepheus, cmd-db describes the entire reservation. The AOP descriptor
++ * identifies the live database inside it, as in the ADSP and BT drivers. */
++static void
++camera_map_cmd_db(void)
++{
++	uint32_t phys = CMD_DB_PHYS, bytes = CMD_DB_SIZE;
++
++	if (sm8150()) {
++		vm_offset_t aop = ml_io_map(0x0c3f0000, PAGE_SIZE);
++
++		if (!aop) {
++			return;
++		}
++		phys = rd(aop + 0x0c);
++		bytes = rd(aop + 0x10);
++		if (phys < CMD_DB_PHYS || phys % __alignof__(struct cmd_db_header) ||
++		    bytes < sizeof(struct cmd_db_header) || (uint64_t)phys + bytes > (uint64_t)CMD_DB_PHYS + CMD_DB_SIZE) {
++			say("camera: invalid AOP command database location %#x, size %#x\n", phys, bytes);
++			return;
++		}
++	}
++	vm_offset_t base = ml_io_map_unmappable(CMD_DB_PHYS, CMD_DB_SIZE, VM_WIMG_WCOMB);
++	if (!base) {
++		return;
++	}
++	const struct cmd_db_header *db = (const struct cmd_db_header *)(base + (phys - CMD_DB_PHYS));
++	if (sm8150()) {
++		if (!darwin_cmd_db_valid(db)) {
++			return;
++		}
++		for (unsigned s = 0; s < CMD_DB_SLAVES; s++) {
++			if (db->slave[s].id && db->slave[s].header_offset % __alignof__(struct cmd_db_entry)) {
++				return;
++			}
++		}
++	}
++	cmd_db = db;
++	cmd_db_bytes = bytes;
++}
+ 
+ /* RPMh's address for a resource, and its levels (as many as `max'); 0: not there. */
+ static uint32_t
+ rpmh_resource(const char *name, uint16_t *levels, unsigned max, unsigned *count)
+ {
+-	if (cmd_db == NULL) {
+-		cmd_db = (const struct cmd_db_header *)ml_io_map_unmappable(CMD_DB_PHYS, CMD_DB_SIZE, VM_WIMG_WCOMB);
++	static bool attempted;
++
++	if (cmd_db == NULL && !attempted) {
++		attempted = true;
++		camera_map_cmd_db();
+ 	}
+-	return darwin_cmd_db_levels(cmd_db, CMD_DB_SIZE, name, levels, max, count);
++	return darwin_cmd_db_levels(cmd_db, cmd_db_bytes ? cmd_db_bytes : CMD_DB_SIZE, name, levels, max, count);
+ }
+ 
+ static void
+@@ -1619,7 +1663,8 @@
+  *   RPMh   CX at SVS (128) for camcc's clocks at 400 MHz, MX at SVS_L1 (192) for PLL0's 1.2 GHz --
+  *          asked through DRV 2's second TCS for requests made at once, as camcc's vdd_cx and vdd_mx
+  *          votes are, and given back (position 0) at the end: DRV 2 holds no other vote on them
+- *          (cam=1 looks: none of its TCSs has a command for either)
++ *          (cam=1 looks: none of its TCSs has a command for either). The SM8150 RX2 owner instead
++ *          holds both votes throughout the session. The camera checks them without changing them.
+  *   GCC    camera_hf_axi, camera_sf_axi (where each is: the SoC file's camera { }, as all the clocks below)
+  *   camcc  PLL0 (Lucid, as the SoC file's pll0-config: 1200 MHz on an SM7325), then the RCGs
+  *          slow_ahb 80 MHz, camnoc_axi 150, cphy_rx 400, csiNphytimer 300, ife_lite_0_csid 400,
+@@ -1641,6 +1686,57 @@
+ 
+ static bool rails_voted;
+ 
++/* RX2 owns the APPS ACTIVE votes on a native A640 boot. As in adsp.c,
++ * examine a completed reply while the renewal worker cannot issue another
++ * request. Never fall back to writing the shared rails on a bad handoff. */
++#if __has_include("a640-native/gpu-lease.h")
++#include "a640-native/gpu-lease.h"
++
++static bool
++camera_rx2_held(uint64_t pa)
++{
++	uint16_t cx[16], mx[16];
++	unsigned ncx, nmx;
++
++	if (leaving || !darwin_gpu_ready() || !pa || (pa & 127) || pa >= (1ull << 36) - sizeof(struct a640_gpu_lease) ||
++	    rpmh_resource("cx.lvl", cx, 16, &ncx) != 0x30000 || ncx <= 6 || cx[6] != 384 ||
++	    rpmh_resource("mx.lvl", mx, 16, &nmx) != 0x30010 || nmx <= 4 || mx[4] != 256) {
++		return false;
++	}
++	vm_offset_t offset = pa & PAGE_MASK;
++	vm_size_t bytes = round_page(offset + sizeof(struct a640_gpu_lease));
++	vm_offset_t base = ml_io_map_unmappable(pa - offset, bytes, VM_WIMG_WCOMB);
++	if (!base) {
++		return false;
++	}
++	const volatile struct a640_gpu_lease *p = (const volatile struct a640_gpu_lease *)(base + offset);
++	darwin_rpmh_lock();
++	uint32_t reply = p->reply;
++	darwin_barrier();
++	uint64_t generation = p->generation;
++	/* ARC_READ_OK is 5 in cepheus/a640/arc-read-rx2.h. */
++	bool ok = p->magic == A640_GPU_LEASE_MAGIC && p->version == A640_GPU_LEASE_VERSION &&
++	    p->bytes == sizeof(*p) && p->reserved == 1 && generation && generation == p->request_generation &&
++	    generation == p->reply_generation && reply && reply == p->request &&
++	    (p->operation == A640_LEASE_CHECK ||
++	    (p->operation == A640_LEASE_RENEW && (p->features & A640_LEASE_RENEWABLE))) &&
++	    !p->result && !p->blocked && p->held == 1 && p->outcome_cx == 5 && p->outcome_mx == 5 &&
++	    p->cx == 6 && p->mx == 4;
++	darwin_barrier();
++	ok = ok && p->reply == reply && p->request == reply && p->generation == generation;
++	darwin_rpmh_unlock();
++	ml_io_unmap(base, bytes);
++	return ok;
++}
++#else
++static bool
++camera_rx2_held(uint64_t pa)
++{
++	(void)pa;
++	return false;
++}
++#endif
++
+ /* The position of the first level at or above `level' in RPMh's list for that rail; -1: not there. */
+ static int
+ rail_position(const char *name, uint32_t level, uint32_t *address)
+@@ -1670,15 +1766,18 @@
+ 
+ /* Up to three writes to RPMh's resources through the camera's TCS, waited for. */
+ static enum rpmh_sent
+-rpmh_write(unsigned n, const uint32_t *addresses, const uint32_t *values)
++rpmh_write_locked(unsigned n, const uint32_t *addresses, const uint32_t *values)
+ {
+ 	vm_offset_t tcs = rsc + RSC_TCS(CAMERA_TCS);
+ 	uint32_t done = 0, all = (1u << n) - 1;
++	bool shared = sm8150();
+ 
+-	if (rd(tcs + TCS_STATUS) == 0) {
++	if (rd(tcs + TCS_STATUS) == 0 || (shared && (rd(tcs + TCS_ENABLED) || rd(tcs + TCS_CONTROL) ||
++	    (rd(rsc + RSC_IRQ_STATUS) & (1u << CAMERA_TCS))))) {
+ 		say("camera: TCS %u of the sequencer is busy (control %#x): nothing sent\n", CAMERA_TCS, rd(tcs + TCS_CONTROL));
+ 		return RPMH_NOT_SENT;
+ 	}
++	uint32_t saved_wait = shared ? rd(tcs + TCS_WAIT_FOR_DONE) : 0;
+ 	wr(rsc + RSC_IRQ_CLEAR, 1u << CAMERA_TCS);
+ 	for (unsigned r = 0; r < n; r++) {
+ 		wr(tcs + TCS_COMMAND(r), MSGID_WRITE_WAITED);
+@@ -1687,6 +1786,7 @@
+ 	}
+ 	wr(tcs + TCS_WAIT_FOR_DONE, all);
+ 	wr(tcs + TCS_ENABLED, all);
++	darwin_barrier();
+ 	wr(tcs + TCS_CONTROL, rd(tcs + TCS_CONTROL) & ~TCS_TRIGGER);
+ 	wr(tcs + TCS_CONTROL, rd(tcs + TCS_CONTROL) | TCS_ACTIVE_MODE);
+ 	wr(tcs + TCS_CONTROL, rd(tcs + TCS_CONTROL) | TCS_TRIGGER);
+@@ -1697,7 +1797,10 @@
+ 		for (unsigned r = 0; r < n; r++) {
+ 			completed += (rd(tcs + TCS_COMMAND(r) + 12) >> 16) & 1;
+ 		}
+-		done = (rd(rsc + RSC_IRQ_STATUS) & (1u << CAMERA_TCS)) || completed == n;
++		/* RX2 also uses this slot for ARC reads. A previous command's
++		 * completion bit is not an acknowledgement of this write. */
++		bool irq = (rd(rsc + RSC_IRQ_STATUS) & (1u << CAMERA_TCS)) != 0;
++		done = shared ? irq && rd(tcs + TCS_STATUS) != 0 : irq || completed == n;
+ 		if (!done) {
+ 			spin_us(50);
+ 		}
+@@ -1708,7 +1811,28 @@
+ 	wr(rsc + RSC_IRQ_CLEAR, 1u << CAMERA_TCS);
+ 	wr(tcs + TCS_CONTROL, rd(tcs + TCS_CONTROL) & ~(TCS_TRIGGER | TCS_ACTIVE_MODE));
+ 	wr(tcs + TCS_ENABLED, 0);
++	if (shared) {
++		wr(tcs + TCS_WAIT_FOR_DONE, saved_wait);
++		darwin_barrier();
++	}
+ 	return done != 0 ? RPMH_DONE : RPMH_NO_ANSWER;
++}
++
++/* RX2 reads the ARC floors through the same DRV2/TCS1. Its caller holds
++ * this lock from request through reply. Other cores are stopped at exit. */
++static enum rpmh_sent
++rpmh_write(unsigned n, const uint32_t *addresses, const uint32_t *values)
++{
++	bool take_lock = sm8150() && !leaving;
++
++	if (take_lock) {
++		darwin_rpmh_lock();
++	}
++	enum rpmh_sent sent = rpmh_write_locked(n, addresses, values);
++	if (take_lock) {
++		darwin_rpmh_unlock();
++	}
++	return sent;
+ }
+ 
+ /*
+@@ -1787,7 +1911,9 @@
+ 	sent = rpmh_write(1, &where, &value);
+ 	done = sent == RPMH_DONE;
+ 	if (on && sent != RPMH_NOT_SENT) {
+-		state->voted = true;            /* (sent, answered or not: it may be in force) */
++		/* A private vote may require cleanup even on timeout. A shared
++		 * vote can only be reused after a positive acknowledgement. */
++		state->voted = done || !state->shared;
+ 	} else if (!on && done) {
+ 		state->voted = false;
+ 	}
+@@ -1804,6 +1930,21 @@
+ static bool
+ rails(bool on)
+ {
++	if (sm8150()) {
++		uint64_t pa = 0;
++		uint32_t mode = 0;
++		bool mailbox = PE_parse_boot_argn("gpu_lease_pa", &pa, sizeof(pa));
++
++		(void)PE_parse_boot_argn("adreno_native", &mode, sizeof(mode));
++		if (mailbox || mode) {
++			if (!on) {
++				return true;    /* never withdraw the owner's votes */
++			}
++			bool held = mode == 7 && mailbox && camera_rx2_held(pa);
++			say("camera: RX2 ACTIVE CX=6 MX=4 %s, no shared rail write\n", held ? "verified" : "unavailable");
++			return held;
++		}
++	}
+ 	uint32_t addresses[2], values[2];
+ 	int cx = rail_position("cx.lvl", CX_LEVEL, &addresses[0]), mx = rail_position("mx.lvl", MX_LEVEL, &addresses[1]);
+ 	enum rpmh_sent sent;

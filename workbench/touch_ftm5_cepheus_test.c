@@ -53,6 +53,9 @@ static int __printflike(1, 2) touch_console(const char *format, ...);
 #undef absolutetime_to_nanoseconds
 #undef mach_absolute_time
 
+/* The standalone touch model supplies the timestamp normally shared with the GPU. */
+uint64_t hakios_bench_fifo_after;
+
 static struct hakios_board phone = { .name = "cepheus", .soc = "sm8150", .features = HAKIOS_HAS_TOUCH_FTM5_CEPHEUS };
 const struct hakios_board *hakios_board(void) { return &phone; }
 bool hakios_board_has(uint32_t feature) { return (phone.features & feature) != 0; }
@@ -2006,6 +2009,7 @@ test_cycle(const char *which)
 		pthread_t thread;
 		assert(!pthread_create(&thread, NULL, linux_poll_worker, NULL));
 		assert(!pthread_join(thread, NULL));
+		assert(!hakios_bench_fifo_after);
 	} else {
 		success = start_native();
 	}

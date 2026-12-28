@@ -3,7 +3,7 @@
  * cell, the nearest cell for each pixel of the picture (previews), or every pixel by bilinear
  * demosaic (stills); per pixel, in this order: the black level off, lens shading (a grid of gains per
  * colour, when there is one), the white balance's and AE's gains, the colour matrix (identity until
- * one is set), sRGB's curve. Grey-world white balance; no noise reduction yet. The colour matrix and
+ * one is set), sRGB's curve. Grey-world white balance. The colour matrix and
  * the lens shading can come from the camera's own tuning (isp_load_tuning(), isp_tune()).
  */
 #include <fcntl.h>
@@ -13,6 +13,11 @@
 #include <unistd.h>
 #include <sys/stat.h>
 #include "camera_isp.h"
+
+#if defined(HAKIOS_CEPHEUS_VIDEO) && defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#define CEPHEUS_NEON 1
+#endif
 
 #define WHITE           959             /* 1023 less the black level of 64 */
 
@@ -76,6 +81,50 @@ cell(const uint8_t *top, size_t stride, uint32_t cx, int v[4])
 	}
 }
 
+#if defined(HAKIOS_CEPHEUS_REAR) && defined(HAKIOS_CEPHEUS_VIDEO)
+/* Sum both greens of every RGGB cell in four-cell blocks. Each RAW10 group
+ * contains two cells, and a focus window can start at either of them. */
+static inline void
+focus_row(const uint8_t *top, size_t stride, unsigned cx, unsigned blocks, uint16_t *sums)
+{
+	unsigned bx = 0;
+#ifdef CEPHEUS_NEON
+	static const uint8_t high[] = {0,2,5,7,10,12,15,17,20,22,25,27,30,32,35,37,40};
+	static const uint8_t low[] = {4,4,9,9,14,14,19,19,24,24,29,29,34,34,39,39,44};
+	static const int8_t shift[] = {0,-4,0,-4,0,-4,0,-4,0,-4,0,-4,0,-4,0,-4,0};
+	uint8x16_t hi = vld1q_u8(high + (cx & 1)), lo = vld1q_u8(low + (cx & 1));
+	int8x16_t sh = vld1q_s8(shift + (cx & 1));
+	for (; bx + 4 <= blocks && (cx >> 1) * 5 + 48 <= stride; bx += 4, cx += 16) {
+		const uint8_t *p = top + (cx >> 1) * 5;
+		uint8x16x3_t a = vld1q_u8_x3(p), d = vld1q_u8_x3(p + stride);
+		uint8x16_t ah = vqtbl3q_u8(a, vaddq_u8(hi, vdupq_n_u8(1)));
+		uint8x16_t dh = vqtbl3q_u8(d, hi);
+		uint8x16_t al = vshlq_u8(vqtbl3q_u8(a, lo), vsubq_s8(sh, vdupq_n_s8(2)));
+		uint8x16_t dl = vshlq_u8(vqtbl3q_u8(d, lo), sh);
+		uint16x8_t black = vdupq_n_u16(64);
+		uint16x8_t left = vqsubq_u16(vsliq_n_u16(vmovl_u8(vget_low_u8(al)), vmovl_u8(vget_low_u8(ah)), 2), black);
+		uint16x8_t right = vqsubq_u16(vsliq_n_u16(vmovl_high_u8(al), vmovl_high_u8(ah), 2), black);
+		left = vaddq_u16(left, vqsubq_u16(vsliq_n_u16(vmovl_u8(vget_low_u8(dl)), vmovl_u8(vget_low_u8(dh)), 2), black));
+		right = vaddq_u16(right, vqsubq_u16(vsliq_n_u16(vmovl_high_u8(dl), vmovl_high_u8(dh), 2), black));
+		uint16x8_t pairs = vpaddq_u16(left, right);
+		uint16x4_t groups = vpadd_u16(vget_low_u16(pairs), vget_high_u16(pairs));
+		vst1_u16(sums + bx, vadd_u16(vld1_u16(sums + bx), groups));
+	}
+#endif
+	for (; bx < blocks; bx++) {
+		unsigned g = 0;
+		for (unsigned j = 0; j < 4; j++, cx++) {
+			const uint8_t *a = top + (cx >> 1) * 5, *d = a + stride;
+			unsigned o = (cx & 1) * 2;
+			unsigned ga = (a[o + 1] << 2) | ((a[4] >> (2 * o + 2)) & 3);
+			unsigned gd = (d[o] << 2) | ((d[4] >> (2 * o)) & 3);
+			g += (ga > 64 ? ga - 64 : 0) + (gd > 64 ? gd - 64 : 0);
+		}
+		sums[bx] += g;
+	}
+}
+#endif
+
 float
 isp_sharpness(const struct hakios_camera_frame *f, const uint8_t *raw, float x0, float y0, float x1, float y1, float *level)
 {
@@ -100,9 +149,21 @@ isp_sharpness(const struct hakios_camera_frame *f, const uint8_t *raw, float x0,
 	 * focus went wherever it liked.
 	 */
 	for (uint32_t by = cy0; by + BLOCK <= cy1; by += BLOCK, rows++) {
+#if defined(HAKIOS_CEPHEUS_REAR) && defined(HAKIOS_CEPHEUS_VIDEO)
+		uint16_t sums[MAX_BLOCKS];  /* 32 greens per block, max 30688 */
+		if (f->bayer == 0) {
+			memset(sums, 0, blocks_w * sizeof(*sums));
+			for (uint32_t cy = by; cy < by + BLOCK; cy++)
+				focus_row(raw + (size_t)cy * 2 * f->stride, f->stride, cx0, blocks_w, sums);
+		}
+#endif
 		for (uint32_t bx = 0; bx < blocks_w; bx++) {
 			uint32_t g = 0;
-
+#if defined(HAKIOS_CEPHEUS_REAR) && defined(HAKIOS_CEPHEUS_VIDEO)
+			if (f->bayer == 0)
+				g = sums[bx];
+			else
+#endif
 			for (uint32_t cy = by; cy < by + BLOCK; cy++) {
 				const uint8_t *top = raw + (size_t)cy * 2 * f->stride;
 
@@ -137,6 +198,21 @@ isp_sharpness(const struct hakios_camera_frame *f, const uint8_t *raw, float x0,
 
 static inline void lsc_at(const struct isp *isp, float u, float v, float g[3]);
 
+#if defined(HAKIOS_CEPHEUS_VIDEO) && (defined(HAKIOS_CEPHEUS_FRONT_ONLY) || defined(HAKIOS_CEPHEUS_REAR))
+bool
+cepheus_video_frame(const struct hakios_camera_frame *f)
+{
+#ifdef HAKIOS_CEPHEUS_REAR
+	if (f->format == 1 && f->bayer == 0 && f->black == 64) {
+		return (f->width == 4000 && (f->height == 3000 || f->height == 2250) && !memcmp(f->chip, "IMX586", sizeof("IMX586"))) ||
+		    (f->width == 4656 && f->height == 2608 && !memcmp(f->chip, "IMX481", sizeof("IMX481")));
+	}
+#endif
+	return f->width == 2592 && f->height == 1940 && f->format == 1 && f->bayer == 1 &&
+	    !memcmp(f->chip, "S5K3T1", sizeof("S5K3T1"));
+}
+#endif
+
 void
 isp_measure(const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw, struct isp_stats *s)
 {
@@ -149,19 +225,24 @@ isp_measure(const struct isp *isp, const struct hakios_camera_frame *f, const ui
 	cell_places(f->bayer, &r, &b);
 	/* (every 8th cell of every 8th pair of lines: 23 000 of the wide camera's 4000x3000, plenty for the levels and the
 	 * white balance; every 4th took 4 ms of each frame on the phone, 28.11) */
-	for (uint32_t cy = 0; cy < cells_h; cy += 8) {
+	unsigned spacing = 8;
+#if defined(HAKIOS_CEPHEUS_VIDEO) && (defined(HAKIOS_CEPHEUS_FRONT_ONLY) || defined(HAKIOS_CEPHEUS_REAR))
+	/* Meter every frame. A 16-cell grid still covers the full sensor with at least 4941 samples. */
+	if (cepheus_video_frame(f)) spacing = 16;
+#endif
+	for (uint32_t cy = 0; cy < cells_h; cy += spacing) {
 		const uint8_t *top = raw + (size_t)cy * 2 * f->stride;
 		float v_pos = cells_h > 1 ? (float)cy / (cells_h - 1) : 0;
 
-		for (uint32_t cx = 0; cx < cells_w; cx += 8) {
-			int v[4], g = 0, top_v = 0;
+		for (uint32_t cx = 0; cx < cells_w; cx += spacing) {
+			int v[4];
 
 			cell(top, f->stride, cx, v);
-			for (int i = 0; i < 4; i++) {
-				g += i != r && i != b ? v[i] : 0;
-				top_v = v[i] > top_v ? v[i] : top_v;
-			}
-			g /= 2;
+			/* The two greens are the horizontal and vertical neighbours of red. */
+			int g = (v[r ^ 1] + v[r ^ 2]) >> 1;
+			int top_v = v[0] > v[1] ? v[0] : v[1];
+			int bottom_v = v[2] > v[3] ? v[2] : v[3];
+			top_v = top_v > bottom_v ? top_v : bottom_v;
 			sum[0] += v[r];
 			sum[1] += g;
 			sum[2] += v[b];
@@ -250,9 +331,22 @@ isp_ae(struct isp *isp, const struct hakios_camera_frame *f, const struct isp_st
 		ratio = 0.9 * WHITE / bright > target / mean * 0.5 ? 0.9 * WHITE / bright : target / mean * 0.5;
 	}
 	ratio = ratio < 0.25 ? 0.25 : ratio > 4 ? 4 : ratio;
+#if defined(HAKIOS_CEPHEUS_VIDEO) && (defined(HAKIOS_CEPHEUS_FRONT_ONLY) || defined(HAKIOS_CEPHEUS_REAR))
+	/* Keep the stock 30 Hz period even when AE would normally extend
+	 * exposure beyond it. The gain calculation below compensates instead.
+	 * A long frame inherited from the preceding stream may be correctly
+	 * exposed and still need shortening. */
+	bool video = cepheus_video_frame(f);
+	if (video) longest = f->frame_lines_min;
+	if (ratio > 0.94 && ratio < 1.06) {
+		if (!video || f->frame_lines <= longest) return false;
+		ratio = 1;
+	}
+#else
 	if (ratio > 0.94 && ratio < 1.06) {
 		return false;
 	}
+#endif
 	want = now * pow(ratio, 0.7);
 	if (want <= fast) {
 		lines = want < 4 ? 4 : (uint32_t)want;
@@ -594,6 +688,197 @@ nv12_pair(const uint8_t *rgb0, const uint8_t *rgb1, uint32_t width, uint8_t *y0_
 	memcpy(uv_out, luv, (width + 1) & ~1u);
 }
 
+#if defined(HAKIOS_CEPHEUS_VIDEO) && (defined(HAKIOS_CEPHEUS_FRONT_ONLY) || defined(HAKIOS_CEPHEUS_REAR))
+/* High digital gain makes the AVC motion search chase random noise.
+ * Blend small changes with the previous filtered value, let large changes
+ * through immediately. Each render strip owns the same rows in history.
+ * Read only normal RAM, never the write-combined output surface. */
+static inline void
+video_temporal(uint8_t *restrict row, uint8_t *restrict previous, bool valid)
+{
+	if (valid) {
+#ifdef CEPHEUS_NEON
+		for (unsigned x = 0; x < 1280; x += 16) {
+			uint8x16_t a = vld1q_u8(row + x), b = vld1q_u8(previous + x);
+			uint8x16_t delta = vabdq_u8(a, b);
+			/* Round only the outer half-add for (a + 3*b + 2) / 4. */
+			uint8x16_t slow = vrhaddq_u8(vhaddq_u8(a, b), b);
+			uint8x16_t mix = vbslq_u8(vcleq_u8(delta, vdupq_n_u8(48)), vrhaddq_u8(a, b), a);
+			mix = vbslq_u8(vcleq_u8(delta, vdupq_n_u8(24)), slow, mix);
+			vst1q_u8(row + x, mix);
+			vst1q_u8(previous + x, mix);
+		}
+		return;
+#else
+		for (unsigned x = 0; x < 1280; x++) {
+			unsigned a = row[x], b = previous[x];
+			unsigned delta = a > b ? a - b : b - a;
+			row[x] = delta <= 24 ? (a + 3*b + 2) >> 2 : delta <= 48 ? (a + b + 1) >> 1 : a;
+		}
+#endif
+	}
+	memcpy(previous, row, 1280);
+}
+
+#if defined(CEPHEUS_NEON) && defined(HAKIOS_CEPHEUS_REAR)
+/* The eight chosen cells span at most 14 sites in a row of 2328 cells.
+ * Gather their 16 samples from a 48-byte window, shifted left at the
+ * right edge so the load stays inside the active row even without padding.
+ * Build these byte selectors once per strip, including crop and rotation. */
+struct rggb_gather {
+	uint8_t high[16], low[8];
+	int8_t shift[8];
+	uint16_t offset;
+};
+
+static inline void
+rggb_map(struct rggb_gather *map, const uint16_t *column, unsigned row_bytes)
+{
+	unsigned first = column[0] < column[7] ? column[0] : column[7];
+	unsigned base = (first >> 1) * 5;
+	if (base > row_bytes - 48)
+		base = row_bytes - 48;
+	map->offset = base;
+	for (unsigned i = 0; i < 8; i++) {
+		unsigned cx = column[i], group = (cx >> 1) * 5 - base;
+		map->high[i] = group + 2 * (cx & 1);
+		map->high[i + 8] = map->high[i] + 1;
+		map->low[i] = group + 4;
+		map->shift[i] = (cx & 1) ? -4 : 0;
+	}
+}
+
+static inline uint16x8x2_t
+rggb_unpack(const uint8_t *row, const struct rggb_gather *map)
+{
+	uint8x16x3_t bytes = vld1q_u8_x3(row + map->offset);
+	uint8x16_t high = vqtbl3q_u8(bytes, vld1q_u8(map->high));
+	uint8x8_t low = vshl_u8(vqtbl3_u8(bytes, vld1_u8(map->low)), vld1_s8(map->shift));
+	uint16x8_t bits = vmovl_u8(low);
+	uint16x8x2_t pair;
+	pair.val[0] = vsliq_n_u16(bits, vmovl_u8(vget_low_u8(high)), 2);
+	pair.val[1] = vsliq_n_u16(vshrq_n_u16(bits, 2), vmovl_high_u8(high), 2);
+	return pair;
+}
+
+static inline void
+rggb_line(const uint8_t *a, const uint8_t *d, const struct rggb_gather *map,
+    const uint64_t lut[3][1024], uint64_t *line)
+{
+	uint16x8_t black = vdupq_n_u16(64);
+	for (unsigned x = 0; x < 1280; x += 8, map++) {
+		uint16x8x2_t rg = rggb_unpack(a, map), gb = rggb_unpack(d, map);
+		uint16x8_t green = vhaddq_u16(vmaxq_u16(rg.val[1], black), vmaxq_u16(gb.val[0], black));
+		/* The red and blue tables already clip at black. */
+#ifdef __clang__
+#pragma clang loop unroll(full)
+#endif
+		for (unsigned i = 0; i < 8; i++)
+			line[x + i] = lut[0][rg.val[0][i]] + lut[1][green[i]] + lut[2][gb.val[1][i]];
+	}
+}
+#endif
+
+/* Fold black level, gains, gamma and the video-range Y coefficients into
+ * three tables. Bits 16..23 of their sum are Y. Summing a 2x2 block
+ * leaves the three RGB sums in bits 26..35, 36..45 and 46..55:
+ * 4 * (255 * (16829 + 33039 + 6416) + (16 << 16) + (1 << 15)) < 2^26
+ * and each colour sums to at most 4 * 255. */
+static void
+cepheus_720p(const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw,
+    uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_stride, uint32_t first_row, uint32_t end_row,
+    uint32_t x0, uint32_t y0, uint32_t cw, uint32_t ch, const int32_t m[3][3], const int32_t *k)
+{
+	enum { W = 1280, H = 720, CELLS = 2592 / 2 };
+	uint64_t lut[3][1024];
+	uint8_t luma[2][W], chroma[W];
+	uint16_t column[W];
+	uint64_t line[2][CELLS];
+
+	for (unsigned c = 0; c < 3; c++) {
+		uint64_t factor = (UINT64_C(1) << (26 + c * 10)) + k[c];
+		uint32_t bias = c == 0 ? (16 << 16) + (1 << 15) : 0;
+
+		for (int i = 0; i < 1024; i++) {
+			int v = (m[c][c] * (i < 64 ? 0 : i - 64) + 128) >> 8;
+			lut[c][i] = isp->gamma[v < 0 ? 0 : v > 4095 ? 4095 : v] * factor + bias;
+		}
+	}
+	uint32_t step = (cw << 16) / W;
+	for (unsigned x = 0; x < W; x++) {
+		unsigned xs = isp->turned ? W - 1 - x : x;
+		column[x] = x0 + ((xs * step) >> 16);
+	}
+#if defined(CEPHEUS_NEON) && defined(HAKIOS_CEPHEUS_REAR)
+	struct rggb_gather map[W / 8];
+	if (f->bayer == 0) {
+		for (unsigned x = 0; x < W; x += 8)
+			rggb_map(map + x / 8, column + x, f->width / 4 * 5);
+	}
+#endif
+	for (unsigned row = first_row & ~1u; row < end_row && row < H; row += 2) {
+		for (unsigned l = 0; l < 2; l++) {
+			unsigned rs = isp->turned ? H - 1 - row - l : row + l;
+			const uint8_t *a = raw + (size_t)(y0 + rs * ch / H) * 2 * f->stride;
+			const uint8_t *d = a + f->stride;
+#ifdef HAKIOS_CEPHEUS_REAR
+			/* Bayer RGGB. Gather only the 1280 selected cells. Source
+			 * columns can be wider than the GRBG scratch line. */
+			if (f->bayer == 0) {
+#ifdef CEPHEUS_NEON
+				rggb_line(a, d, map, lut, line[l]);
+#else
+				for (unsigned x = 0; x < W; x++) {
+					int v[4];
+					cell(a, f->stride, column[x], v);
+					line[l][x] = lut[0][64 + v[0]] + lut[1][64 + ((v[1] + v[2]) >> 1)] +
+					    lut[2][64 + v[3]];
+				}
+#endif
+				continue;
+			}
+#endif
+			/* Unpack both cells of every RAW10 group with constant offsets.
+			 * Select and turn columns afterwards. Clip each green before averaging. */
+			for (unsigned x = 0; x < CELLS; x += 2, a += 5, d += 5) {
+				for (unsigned i = 0; i < 2; i++) {
+					unsigned g0 = (a[2 * i] << 2) | ((a[4] >> (4 * i)) & 3);
+					unsigned rv = (a[2 * i + 1] << 2) | ((a[4] >> (4 * i + 2)) & 3);
+					unsigned bv = (d[2 * i] << 2) | ((d[4] >> (4 * i)) & 3);
+					unsigned g1 = (d[2 * i + 1] << 2) | ((d[4] >> (4 * i + 2)) & 3);
+					unsigned gv = ((g0 < 64 ? 64 : g0) + (g1 < 64 ? 64 : g1)) >> 1;
+					line[l][x + i] = lut[0][rv] + lut[1][gv] + lut[2][bv];
+				}
+			}
+		}
+		for (unsigned x = 0; x < W; x += 2) {
+			uint64_t sum = 0;
+			for (unsigned dx = 0; dx < 2; dx++) {
+				for (unsigned l = 0; l < 2; l++) {
+					uint64_t pixel = line[l][f->bayer == 0 ? x + dx : column[x + dx]];
+					luma[l][x + dx] = (uint8_t)(pixel >> 16);
+					sum += pixel;
+				}
+			}
+			int r = (sum >> 26) & 1023, g = (sum >> 36) & 1023, b = (sum >> 46) & 1023;
+			/* Video range bounds Cb and Cr to 16..240. */
+			int bias = (128 << 18) + (1 << 17) - 1;
+			chroma[x] = (k[3] * r + k[4] * g + k[5] * b + bias) >> 18;
+			chroma[x + 1] = (k[6] * r + k[7] * g + k[8] * b + bias) >> 18;
+		}
+		if (isp->video_history) {
+			uint8_t *prev = isp->video_history;
+			video_temporal(luma[0], prev + row * W, isp->history_valid);
+			video_temporal(luma[1], prev + (row + 1) * W, isp->history_valid);
+			video_temporal(chroma, prev + (H + row / 2) * W, isp->history_valid);
+		}
+		memcpy(y + (size_t)row * y_stride, luma[0], W);
+		memcpy(y + (size_t)(row + 1) * y_stride, luma[1], W);
+		memcpy(uv + (size_t)(row / 2) * uv_stride, chroma, W);
+	}
+}
+#endif
+
 /*
  * The moving picture the quick way: the same picture as render_line() and nv12_pair() make of the
  * nearest cell for each pixel (the picture no larger than the crop's cells), in whole numbers and in
@@ -640,6 +925,12 @@ render_nv12_nearest(const struct isp *isp, const struct hakios_camera_frame *f, 
 		}
 	}
 
+#if defined(HAKIOS_CEPHEUS_VIDEO) && (defined(HAKIOS_CEPHEUS_FRONT_ONLY) || defined(HAKIOS_CEPHEUS_REAR))
+	if (video_range && width == 1280 && height == 720 && p.identity && !isp->lsc.on && cepheus_video_frame(f)) {
+		cepheus_720p(isp, f, raw, y, y_stride, uv, uv_stride, first_row, end_row, x0, y0, cw, ch, m, k);
+		return true;
+	}
+#endif
 	uint8_t yline[2][8192], uvline[8192 + 2];
 
 	/* each column of the picture (in its order: turned, from the frame's other end): its cell, the shading's place */
@@ -1058,15 +1349,15 @@ unpack_line(const struct hakios_camera_frame *f, const uint8_t *raw, int y, int 
 	}
 }
 
-/* one line (y) at full size as 8-bit R, G, B, from the lines y - 1, y, y + 1 (l[0..2]) */
+/* Part of line y at full size as 8-bit R, G, B, from the lines y - 1, y, y + 1 (l[0..2]). */
 static void
-full_line(const struct isp *isp, const struct hakios_camera_frame *f, const int *const l[3], uint32_t y, const int colour[4],
-    const struct pipe *p, uint8_t *rgb)
+full_span(const struct isp *isp, const struct hakios_camera_frame *f, const int *const l[3], uint32_t y, const int colour[4],
+    const struct pipe *p, uint8_t *rgb, int first, int end)
 {
 	int w = (int)f->width;
 	float v_pos = f->height > 1 ? (float)y / (f->height - 1) : 0, gains[3] = { 1, 1, 1 };
 
-	for (int x = 0; x < w; x++) {
+	for (int x = first; x < end; x++) {
 		float sum[3] = { 0, 0, 0 };
 		int n[3] = { 0, 0, 0 };
 
@@ -1095,6 +1386,13 @@ full_line(const struct isp *isp, const struct hakios_camera_frame *f, const int 
 		pixel(isp, p, sum[0] / (n[0] ? n[0] : 1) * gains[0], sum[1] / (n[1] ? n[1] : 1) * gains[1],
 		    sum[2] / (n[2] ? n[2] : 1) * gains[2], rgb + 3 * x);
 	}
+}
+
+static inline void
+full_line(const struct isp *isp, const struct hakios_camera_frame *f, const int *const l[3], uint32_t y, const int colour[4],
+    const struct pipe *p, uint8_t *rgb)
+{
+	full_span(isp, f, l, y, colour, p, rgb, 0, (int)f->width);
 }
 
 void
@@ -1147,6 +1445,75 @@ demosaic_row(const struct isp *isp, const struct hakios_camera_frame *f, const u
 	full_line(isp, f, (const int *const *)l, row, colour, p, rgb);
 }
 
+#ifdef HAKIOS_CEPHEUS_REAR
+/* One instance per still-image strip. A site inside the sensor has one, two or four
+ * samples of each colour. Their exact means fit in quarter steps above black.
+ * With an identity matrix and no lens shading, a lookup then gives pixel()'s
+ * result with all gains and the same rounding, even for saturated highlights. */
+struct still_rggb {
+	int loaded[3];
+	uint8_t lut[3][LUT_WHITE + 1];
+};
+
+static bool
+still_rggb_init(struct still_rggb *state, const struct isp *isp, const struct hakios_camera_frame *f, const struct pipe *p)
+{
+	if (isp_reference || !p->identity || isp->lsc.on || f->format != 1 || f->bayer != 0 || f->black != 64 ||
+	    !((f->width == 4000 && f->height == 3000 && !memcmp(f->chip, "IMX586", sizeof("IMX586"))) ||
+	    (f->width == 4656 && f->height == 2608 && !memcmp(f->chip, "IMX481", sizeof("IMX481"))))) {
+		return false;
+	}
+	for (int c = 0; c < 3; c++) {
+		state->loaded[c] = -1;
+		for (int i = 0; i <= LUT_WHITE; i++) {
+			state->lut[c][i] = curve(isp, (i * 0.25f) * p->m[c][c]);
+		}
+	}
+	return true;
+}
+
+static void
+still_rggb_row(struct still_rggb *state, const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw,
+    uint32_t row, const int colour[4], const struct pipe *p, int *const lines[3], uint8_t *rgb)
+{
+	const int *l[3];
+	int w = (int)f->width;
+
+	/* A three-row window works in either orientation, including skipped rows at reduced size. */
+	for (int i = 0; i < 3; i++) {
+		int y = (int)row + i - 1;
+		y = y < 0 ? 0 : y >= (int)f->height ? (int)f->height - 1 : y;
+		int slot = y % 3;
+		if (state->loaded[slot] != y) {
+			unpack_line(f, raw, y, lines[slot]);
+			state->loaded[slot] = y;
+		}
+		l[i] = lines[slot];
+	}
+	/* Clamping can give edge pixels a different divisor. Keep the general calculation there. */
+	if (row == 0 || row + 1 == f->height) {
+		full_line(isp, f, l, row, colour, p, rgb);
+		return;
+	}
+	full_span(isp, f, l, row, colour, p, rgb, 0, 1);
+	full_span(isp, f, l, row, colour, p, rgb, w - 1, w);
+	const int *above = l[0], *here = l[1], *below = l[2];
+	int odd = row & 1, own = odd ? 2 : 0, other = 2 - own;
+	const uint8_t *native = state->lut[own], *green = state->lut[1], *opposite = state->lut[other];
+
+	/* Pairs starting at column 1 are G,R on even lines and B,G on odd lines. */
+	for (int x = 1; x < w - 1; x += 2) {
+		int n = x + 1 - odd, g = x + odd;
+		rgb[3*n + own] = native[4 * here[n]];
+		rgb[3*n + 1] = green[above[n] + below[n] + here[n - 1] + here[n + 1]];
+		rgb[3*n + other] = opposite[above[n - 1] + above[n + 1] + below[n - 1] + below[n + 1]];
+		rgb[3*g + own] = native[2 * (here[g - 1] + here[g + 1])];
+		rgb[3*g + 1] = green[4 * here[g]];
+		rgb[3*g + other] = opposite[2 * (above[g] + below[g])];
+	}
+}
+#endif
+
 void
 isp_render_still_nv12(const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw, uint8_t *y, size_t y_stride,
     uint8_t *uv, size_t uv_stride, uint32_t width, uint32_t height, uint32_t first_row, uint32_t end_row, bool video_range)
@@ -1179,6 +1546,10 @@ isp_render_still_nv12(const struct isp *isp, const struct hakios_camera_frame *f
 	cfa(f->bayer, colour);
 	pipe_init(isp, &p);
 	float sx_step = 2.0f * cw / width, sy_step = 2.0f * ch / height;
+#ifdef HAKIOS_CEPHEUS_REAR
+	struct still_rggb state;
+	bool quick = still_rggb_init(&state, isp, f, &p);
+#endif
 
 	for (uint32_t row = first_row & ~1u; row < end_row && row < height; row += 2) {
 		for (int k = 0; k < 2; k++) {
@@ -1199,7 +1570,14 @@ isp_render_still_nv12(const struct isp *isp, const struct hakios_camera_frame *f
 				}
 				/* (into the slot the other line does not need: sy0's for sy1, and sy1's kept for sy0) */
 				slot[n] = n == 1 ? slot[0] ^ 1 : cached[0] == (int32_t)sy1 ? 1 : 0;
-				demosaic_row(isp, f, raw, want, colour, &p, lines, rows[slot[n]]);
+#ifdef HAKIOS_CEPHEUS_REAR
+				if (quick) {
+					still_rggb_row(&state, isp, f, raw, want, colour, &p, lines, rows[slot[n]]);
+				} else
+#endif
+				{
+					demosaic_row(isp, f, raw, want, colour, &p, lines, rows[slot[n]]);
+				}
 				cached[slot[n]] = (int32_t)want;
 			}
 			const uint8_t *a = rows[slot[0]], *b = rows[slot[1]];

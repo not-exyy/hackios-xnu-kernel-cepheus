@@ -60,3 +60,18 @@ qemu-kernel.log
 *.dtbo
 *.img
 *.log
+
+# Per-device input and capture files.
+.mi9-private/
+fw-camera/
+*.ipsw.partial
+*.xnup
+*.raw
+*.mov
+*.heic
+**/gpt-*.json
+**/ufs-install-proof.json
+**/cepheus-ufs-profile.h
+**/capture.json
+**/screen.png
+/external/faceid/Vision.framework/
